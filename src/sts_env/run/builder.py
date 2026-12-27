@@ -8,6 +8,9 @@ from __future__ import annotations
 
 from ..combat import Combat
 from ..combat import encounters as enc
+from ..combat import encounters_act2 as enc2
+from ..combat import encounters_bosses_act2 as enc2b
+from ..combat import encounters_events_act2 as enc2e
 from ..combat.player_state import PlayerState
 from .character import Character
 
@@ -110,4 +113,32 @@ _ENCOUNTER_FACTORY_MAP: dict[str, object] = {
     # Event encounters
     "three_fungi_beasts_event": enc.three_fungi_beasts_event,
     "lagavulin_event": enc.lagavulin_event,
+    # ----- Act 2 (The City) -----
+    # Weak pool
+    "spheric_guardian": enc2.spheric_guardian,
+    "chosen": enc2.chosen,
+    "shell_parasite": enc2.shell_parasite,
+    "three_byrds": enc2.three_byrds,
+    "two_thieves": enc2.two_thieves,
+    # Strong pool
+    "chosen_and_byrds": enc2.chosen_and_byrds,
+    "sentry_and_sphere": enc2.sentry_and_sphere,
+    "cultist_and_chosen": enc2.cultist_and_chosen,
+    "three_cultist": enc2.three_cultist,
+    "shelled_parasite_and_fungi": enc2.shelled_parasite_and_fungi,
+    "snecko": enc2.snecko,
+    "snake_plant": enc2.snake_plant,
+    "centurion_and_healer": enc2.centurion_and_healer,
+    # Elites
+    "Gremlin Leader": enc2b.gremlin_leader,
+    "Slavers": enc2.slavers,
+    "Book of Stabbing": enc2.book_of_stabbing,
+    # Bosses
+    "automaton": enc2b.automaton,
+    "collector": enc2b.collector,
+    "champ": enc2b.champ,
+    # Event encounters
+    "masked_bandits_event": enc2e.masked_bandits_event,
+    "colosseum_slavers_event": enc2e.colosseum_slavers_event,
+    "colosseum_nobs_event": enc2e.colosseum_nobs_event,
 }
