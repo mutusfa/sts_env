@@ -1,25 +1,31 @@
-"""Card definitions for the Ironclad starter set + selected commons.
+"""Card definitions: the full Ironclad pool, colorless, curses and statuses.
 
 Each card has a CardSpec that carries both static metadata and declarative
 effect data.  Simple cards are pure data; complex cards use the custom=
 callable for effects that don't fit the declarative shape.
 
+The Ironclad (RED) card pool matches sts_lightspeed exactly (A0):
+include/constants/CardPools.h ``RarityCardPool::cardBlob`` with
+groupOffset/groupSize — commons [0:20], uncommons [20:56], rares [56:72].
+
 Cards registered:
   Starter:  Strike x5, Defend x4, Bash x1
   Curse:    AscendersBane (unplayable)
-  Status:   Slimed, Dazed, Burn
-  Common:   Anger, Armaments, Cleave, Clothesline, Flex, Havoc, Headbutt,
-            IronWave, PommelStrike, ShrugItOff, SwordBoomerang, ThunderClap,
-            TrueStrike, TwinStrike, WarCry, WildStrike
-  Uncommon: Bloodletting, BodySlam, BurningPact, Carnage, Combust, Disarm,
-            Dropkick, DualWield, Entrench, FeelNoPain, FlameBarrier,
-            GhostArmor, HeavyBlade, Hemokinesis, Inflame, Metallicize,
-            PowerThrough, Pummel, Rage, Rampage, RecklessCharge, SecondWind,
-            SeeingRed, SearingBlow, Sentinel, SeverSoul, ShockWave,
-            SpotWeakness, Uppercut, Whirlwind, BattleTrance
-  Rare:     Bludgeon, Berserk, Brutality, Corruption, DarkEmbrace, DemonForm,
-            DoubleTap, Exhume, Feed, FiendFire, Immolate, Impervious,
-            Juggernaut, LimitBreak, Offering, Reaper
+  Status:   Slimed, Dazed, Wound, Burn
+  Common (20):   Anger, Armaments, BodySlam, Clash, Cleave, Clothesline, Flex,
+            Havoc, Headbutt, HeavyBlade, IronWave, PerfectedStrike,
+            PommelStrike, ShrugItOff, SwordBoomerang, ThunderClap, TrueGrit,
+            TwinStrike, WarCry, WildStrike
+  Uncommon (36): BattleTrance, BloodForBlood, Bloodletting, BurningPact,
+            Carnage, Combust, DarkEmbrace, Disarm, Dropkick, DualWield,
+            Entrench, Evolve, FeelNoPain, FireBreathing, FlameBarrier,
+            GhostArmor (Ghostly Armor), Hemokinesis, InfernalBlade, Inflame,
+            Intimidate, Metallicize, PowerThrough, Pummel, Rage, Rampage,
+            RecklessCharge, Rupture, SearingBlow, SecondWind, SeeingRed,
+            Sentinel, SeverSoul, ShockWave, SpotWeakness, Uppercut, Whirlwind
+  Rare (16):     Barricade, Berserk, Bludgeon, Brutality, Corruption,
+            DemonForm, DoubleTap, Exhume, Feed, FiendFire, Immolate,
+            Impervious, Juggernaut, LimitBreak, Offering, Reaper
 """
 
 from __future__ import annotations
@@ -238,7 +244,8 @@ def _apply_spec(
         loss = spec.hp_loss + u.get("hp_loss", 0)
         from .engine import lose_hp
 
-        lose_hp(state, loss)  # emits HP_LOSS (Runic Cube, Centennial Puzzle...)
+        # C++ PlayerLoseHp(n, true): card self-damage (Rupture triggers).
+        lose_hp(state, loss, self_damage=True)  # emits HP_LOSS (Runic Cube, ...)
 
     # 1b. Player heal (clamped to max HP)
     if spec.heal:
@@ -354,6 +361,23 @@ def _resolve_card_effects(
             spec.custom(state, hand_index, target_index, upgrade_count)
 
 
+# Cards that have left their pile and are resolving right now ("limbo").
+# Transient: only non-empty during a synchronous play_card/Havoc/Mayhem
+# resolution, never across a step, so it needs no cloning.  Perfected Strike
+# counts these (C++ CardManager::strikeCount counts every Strike card in
+# combat, including the one being played).
+_CARDS_IN_PLAY: list[Card] = []
+
+
+def can_use_clash(state: "CombatState") -> bool:
+    """Clash is playable only if every card in hand is an Attack.
+
+    Source: CardInstance.cpp canUseClash (iterates the whole hand, Clash
+    itself included).
+    """
+    return all(c.spec.card_type == CardType.ATTACK for c in state.piles.hand)
+
+
 def play_card(state: "CombatState", hand_index: int, target_index: int) -> None:
     """Validate and execute a card play, updating state in place."""
     card = state.piles.hand[hand_index]
@@ -369,6 +393,8 @@ def play_card(state: "CombatState", hand_index: int, target_index: int) -> None:
     )
     if not spec.playable and not blue_candle_curse:
         raise ValueError(f"Card {card_id!r} is unplayable.")
+    if card_id == "Clash" and not can_use_clash(state):
+        raise ValueError("Clash can only be played if every card in hand is an Attack.")
 
     # Cost calculation
     effective_cost = card.effective_cost(state.energy)
@@ -390,15 +416,19 @@ def play_card(state: "CombatState", hand_index: int, target_index: int) -> None:
 
     upgraded = 1 if upgrade_count > 0 else 0
     x_energy = effective_cost if spec.x_cost else 0
-    _resolve_card_effects(
-        state, spec, hand_index, target_index, upgraded,
-        x_energy=x_energy, upgrade_count=upgrade_count,
-    )
+    _CARDS_IN_PLAY.append(played_card)
+    try:
+        _resolve_card_effects(
+            state, spec, hand_index, target_index, upgraded,
+            x_energy=x_energy, upgrade_count=upgrade_count,
+        )
+    finally:
+        _CARDS_IN_PLAY.pop()
 
     if blue_candle_curse:
         from .engine import lose_hp
 
-        lose_hp(state, 1)
+        lose_hp(state, 1, self_damage=True)  # C++ PlayerLoseHp(1, true)
         state.piles.move_to_exhaust(played_card)
     elif played_card.effective_exhausts():
         state.piles.move_to_exhaust(played_card)
@@ -484,7 +514,11 @@ def _havoc_custom(state: "CombatState", _hi: int, _ti: int, _upgraded: int) -> N
     )
 
     # Now resolve the top card's effects — any frames it pushes land on top of our thunk
-    _resolve_card_effects(state, top_spec, -1, ti, up, upgrade_count=up)
+    _CARDS_IN_PLAY.append(top_card)
+    try:
+        _resolve_card_effects(state, top_spec, -1, ti, up, upgrade_count=up)
+    finally:
+        _CARDS_IN_PLAY.pop()
 
 
 def _sword_boomerang_custom(state: "CombatState", _hi: int, _ti: int, upgraded: int) -> None:
@@ -762,6 +796,119 @@ def _dual_wield_custom(state: "CombatState", _hi: int, _ti: int, upgraded: int) 
         )
 
 
+def _attack_single(state: "CombatState", ti: int, base_dmg: int) -> None:
+    """One single-target attack hit with ATTACK_DAMAGED emission (as _apply_spec)."""
+    from .events import Event, emit as _emit
+
+    enemy = state.enemies[ti]
+    hp_before = enemy.hp
+    attack_enemy(state, enemy, base_dmg, enemy_index=ti)
+    if 0 < enemy.hp < hp_before:
+        _emit(state, Event.ATTACK_DAMAGED, ti, hp_before=hp_before)
+
+
+def _exhaust_card_from_hand(state: "CombatState", card: Card) -> None:
+    """Move *card* from hand to the exhaust pile and fire exhaust triggers."""
+    from .events import Event, emit as _emit
+
+    if card in state.piles.hand:
+        state.piles.hand.remove(card)
+    state.piles.move_to_exhaust(card)
+    _emit(state, Event.CARD_EXHAUSTED, "player", card=card)
+
+
+def _true_grit_custom(state: "CombatState", _hi: int, _ti: int, upgraded: int) -> None:
+    """True Grit: block is declarative; then exhaust a card from hand.
+
+    Source: BattleContext.cpp TRUE_GRIT — base: ExhaustRandomCardInHand(1);
+    upgraded: ChooseExhaustOne (auto-picks when only one card is in hand).
+    """
+    hand = state.piles.hand
+    if not hand:
+        return
+    if upgraded:
+        if len(hand) == 1:
+            _exhaust_card_from_hand(state, hand[0])
+            return
+        state.pending_stack.append(
+            ChoiceFrame(choices=list(hand), kind="truegrit",
+                        on_choose=_exhaust_card_from_hand)
+        )
+    else:
+        _exhaust_card_from_hand(state, hand[state.rng.randint(0, len(hand) - 1)])
+
+
+def is_strike_card(card_id: str) -> bool:
+    """C++ Cards.h isCardStrikeCard, restricted to the cards we register.
+
+    Every registered id containing "Strike" (Strike, PerfectedStrike,
+    PommelStrike, TwinStrike, WildStrike, SwiftStrike) is in the C++ list.
+    """
+    return "Strike" in card_id.rstrip("+")
+
+
+def _perfected_strike_custom(state: "CombatState", _hi: int, ti: int, upgraded: int) -> None:
+    """Perfected Strike: 6 + 2 (3) per Strike card in combat.
+
+    Source: BattleContext.cpp PERFECTED_STRIKE — ``cards.strikeCount`` counts
+    every Strike card in combat (draw, hand, discard, exhaust and the card
+    being played).
+    """
+    p = state.piles
+    n = sum(
+        1 for pile in (p.draw, p.hand, p.discard, p.exhaust, _CARDS_IN_PLAY)
+        for c in pile if is_strike_card(c.card_id)
+    )
+    _attack_single(state, ti, 6 + n * (3 if upgraded else 2))
+
+
+# C++ CardPools.h CombatTypeCardPool::cardBlob — the 28 Ironclad Attacks that
+# getTrulyRandomCardInCombat(ATTACK) draws from (no Basic cards; Feed and
+# Reaper are excluded as healing cards).  Order kept from C++.
+INFERNAL_BLADE_ATTACKS: tuple[str, ...] = (
+    "SwordBoomerang", "PerfectedStrike", "HeavyBlade", "WildStrike", "Headbutt",
+    "Clothesline", "TwinStrike", "PommelStrike", "ThunderClap", "Clash",
+    "BodySlam", "IronWave", "Cleave", "Anger", "Uppercut", "Dropkick",
+    "Carnage", "SearingBlow", "Whirlwind", "SeverSoul", "Rampage", "Pummel",
+    "BloodForBlood", "Hemokinesis", "RecklessCharge", "Bludgeon", "FiendFire",
+    "Immolate",
+)
+
+
+def _infernal_blade_custom(state: "CombatState", _hi: int, _ti: int, _upgraded: int) -> None:
+    """Infernal Blade: add a random Ironclad Attack to hand; it costs 0 this turn.
+
+    Source: Actions.cpp InfernalBladeAction (setCostForTurn(0) +
+    MakeTempCardInHand, which goes to discard when the hand is full).
+    """
+    from .deck import MAX_HAND_SIZE
+
+    cid = state.rng.choice(INFERNAL_BLADE_ATTACKS)
+    if len(state.piles.hand) < MAX_HAND_SIZE:
+        state.piles.spawn_to_hand(
+            Card(cid, cost_override=0, cost_override_duration="turn"), state
+        )
+    else:
+        # The 0-for-turn cost would be reset at end of turn anyway.
+        state.piles.spawn_to_discard(Card(cid), state)
+
+
+def _barricade_custom(state: "CombatState", _hi: int, _ti: int, _upgraded: int) -> None:
+    state.player_powers.barricade = True
+
+
+def _rupture_custom(state: "CombatState", _hi: int, _ti: int, upgraded: int) -> None:
+    state.player_powers.rupture += 2 if upgraded else 1
+
+
+def _fire_breathing_custom(state: "CombatState", _hi: int, _ti: int, upgraded: int) -> None:
+    state.player_powers.fire_breathing += 10 if upgraded else 6
+
+
+def _evolve_custom(state: "CombatState", _hi: int, _ti: int, upgraded: int) -> None:
+    state.player_powers.evolve += 2 if upgraded else 1
+
+
 # ---------------------------------------------------------------------------
 # Card registry
 # ---------------------------------------------------------------------------
@@ -825,14 +972,21 @@ register("PommelStrike",  cost=1, card_type=A, target=SE, color=R, rarity=CO, at
          upgrade={"attack": 1, "draw": 1})
 register("ThunderClap",   cost=1, card_type=A, target=AE, color=R, rarity=CO, attack=7, vulnerable=1,
          upgrade={"attack": 2})
-register("TrueStrike",    cost=1, card_type=A, target=SE, color=R, rarity=CO, attack=12,
-         upgrade={"attack": 2})
 register("TwinStrike",    cost=1, card_type=A, target=SE, color=R, rarity=CO, attack=5, hits=2,
          upgrade={"attack": 2})
 register("WildStrike",    cost=1, card_type=A, target=SE, color=R, rarity=CO, attack=12,
          upgrade={"attack": 5}, custom=_wild_strike_custom)
 register("SwordBoomerang", cost=1, card_type=A, target=AE, color=R, rarity=CO,
          custom=_sword_boomerang_custom)
+register("BodySlam",       cost=1, card_type=A, target=SE, color=R, rarity=CO,
+         upgrade={"cost": -1}, custom=_body_slam_custom)
+register("HeavyBlade",     cost=2, card_type=A, target=SE, color=R, rarity=CO,
+         custom=_heavy_blade_custom)
+# Clash: playable only when every card in hand is an Attack (can_use_clash).
+register("Clash",          cost=0, card_type=A, target=SE, color=R, rarity=CO, attack=14,
+         upgrade={"attack": 4})
+register("PerfectedStrike", cost=2, card_type=A, target=SE, color=R, rarity=CO,
+         custom=_perfected_strike_custom)
 
 # --- Common Skills ---
 register("Armaments",  cost=1, card_type=S, target=NO, color=R, rarity=CO, block=5,
@@ -846,10 +1000,10 @@ register("ShrugItOff", cost=1, card_type=S, target=NO, color=R, rarity=CO, block
          upgrade={"block": 3, "draw": 1})
 register("WarCry",     cost=0, card_type=S, target=NO, color=R, rarity=CO, exhausts=True, draw=1,
          upgrade={"draw": 1})
+register("TrueGrit",   cost=1, card_type=S, target=NO, color=R, rarity=CO, block=7,
+         upgrade={"block": 2}, custom=_true_grit_custom)
 
 # --- Uncommon Attacks ---
-register("BodySlam",        cost=1, card_type=A, target=SE, color=R, rarity=U,
-         upgrade={"cost": -1}, custom=_body_slam_custom)
 register("Carnage",        cost=2, card_type=A, target=SE, color=R, rarity=U, ethereal=True, attack=20,
          upgrade={"attack": 8})
 register("Dropkick",       cost=1, card_type=A, target=SE, color=R, rarity=U, attack=5,
@@ -868,8 +1022,10 @@ register("Uppercut",       cost=2, card_type=A, target=SE, color=R, rarity=U, at
          upgrade={"attack": 3, "vulnerable": 1, "weak": 1})
 register("Whirlwind",      cost=-1, card_type=A, target=AE, color=R, rarity=U, attack=5, x_cost=True,
          upgrade={"attack": 3})
-register("HeavyBlade",     cost=2, card_type=A, target=SE, color=R, rarity=U,
-         custom=_heavy_blade_custom)
+# Blood for Blood: costs 1 less for each time you lose HP this combat
+# (listeners_powers._blood_for_blood, C++ CardManager::onTookDamage).
+register("BloodForBlood",  cost=4, card_type=A, target=SE, color=R, rarity=U, attack=18,
+         upgrade={"attack": 4, "cost": -1})
 register("Hemokinesis",    cost=1, card_type=A, target=SE, color=R, rarity=U, hp_loss=3,
          attack=15, upgrade={"attack": 6})
 
@@ -903,6 +1059,11 @@ register("SpotWeakness", cost=1, card_type=S, target=SE, color=R, rarity=U, self
          upgrade={"self_strength": 1})
 register("BattleTrance", cost=0, card_type=S, target=NO, color=R, rarity=U, draw=3,
          upgrade={"draw": 1})
+register("InfernalBlade", cost=1, card_type=S, target=NO, color=R, rarity=U, exhausts=True,
+         upgrade={"cost": -1}, custom=_infernal_blade_custom)
+# Intimidate: Weak 1(2) to ALL enemies (C++ DebuffAllEnemy<WEAK>), Artifact respected.
+register("Intimidate",   cost=0, card_type=S, target=AE, color=R, rarity=U, exhausts=True,
+         weak=1, upgrade={"weak": 1})
 
 # --- Uncommon Powers ---
 register("Combust",     cost=1, card_type=P, target=NO, color=R, rarity=U,
@@ -916,6 +1077,11 @@ register("Inflame",     cost=1, card_type=P, target=NO, color=R, rarity=U, self_
          upgrade={"self_strength": 1})
 register("Metallicize", cost=1, card_type=P, target=NO, color=R, rarity=U, metallicize=3,
          upgrade={"metallicize": 1})
+register("DarkEmbrace", cost=2, card_type=P, target=NO, color=R, rarity=U, upgrade={"cost": -1},
+         custom=lambda s, _h, _t, _u: setattr(s.player_powers, 'dark_embrace', s.player_powers.dark_embrace + 1))
+register("Rupture",       cost=1, card_type=P, target=NO, color=R, rarity=U, custom=_rupture_custom)
+register("FireBreathing", cost=1, card_type=P, target=NO, color=R, rarity=U, custom=_fire_breathing_custom)
+register("Evolve",        cost=1, card_type=P, target=NO, color=R, rarity=U, custom=_evolve_custom)
 
 # --- Rare Attacks ---
 register("Bludgeon", cost=3, card_type=A, target=SE, color=R, rarity=RA, attack=32,
@@ -962,8 +1128,8 @@ def _corruption_custom(state: "CombatState", _hi: int, _ti: int, _upgraded: int)
 
 register("Corruption",  cost=3, card_type=P, target=NO, color=R, rarity=RA, upgrade={"cost": -1},
          custom=_corruption_custom)
-register("DarkEmbrace", cost=2, card_type=P, target=NO, color=R, rarity=RA,
-         custom=lambda s, _h, _t, _u: setattr(s.player_powers, 'dark_embrace', s.player_powers.dark_embrace + 1))
+register("Barricade",   cost=3, card_type=P, target=NO, color=R, rarity=RA, upgrade={"cost": -1},
+         custom=_barricade_custom)
 register("DemonForm",   cost=3, card_type=P, target=NO, color=R, rarity=RA,
          custom=lambda s, _h, _t, u: setattr(s.player_powers, 'demon_form', 2 + (1 if u else 0)))
 register("DoubleTap",   cost=1, card_type=P, target=NO, color=R, rarity=RA,

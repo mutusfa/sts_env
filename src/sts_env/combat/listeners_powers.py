@@ -168,7 +168,7 @@ def _combust(state: CombatState, owner: Owner, payload: dict) -> None:
     if owner == "player":
         from .engine import lose_hp
 
-        lose_hp(state, powers.combust)
+        lose_hp(state, powers.combust, self_damage=True)  # C++ PlayerLoseHp(n, true)
         dmg = powers.combust_dmg
         for ei, enemy in enumerate(state.enemies):
             if enemy.hp > 0 and enemy.name != "Empty":
@@ -215,6 +215,48 @@ def _plated_armor_on_damage(state: CombatState, owner: Owner, payload: dict) -> 
         return  # HP_LOSS-type damage (self-damage, Decay...) keeps Plated Armor
     if state.player_powers.plated_armor > 0:
         state.player_powers.plated_armor -= 1
+
+
+@listener(Event.HP_LOSS, "rupture", subscriptions=[(POWER_SUBSCRIPTIONS, "rupture")])
+def _rupture(state: CombatState, owner: Owner, payload: dict) -> None:
+    """Rupture: +N Strength when HP is lost from self-damage.
+
+    Source: Player.cpp Player::hpWasLost — only when ``selfDamage`` is set
+    (C++ PlayerLoseHp/DamagePlayer(..., true): Hemokinesis, Bloodletting,
+    Offering, J.A.X., Combust, Blue Candle curse plays, Decay, Regret).
+    Pain, Brutality and enemy attacks do not count.
+    """
+    if owner != "player" or not payload.get("self_damage"):
+        return
+    if state.player_powers.rupture > 0:
+        state.player_powers.strength += state.player_powers.rupture
+
+
+@listener(Event.HP_LOSS, "blood_for_blood", subscriptions=[])
+def _blood_for_blood(state: CombatState, owner: Owner, payload: dict) -> None:
+    """Every Blood for Blood in hand/draw/discard costs 1 less per HP loss.
+
+    Source: Player.cpp hpWasLost → CardManager::onTookDamage →
+    CardInstance::tookDamage → updateCost(-1) (floored at 0; exhaust pile
+    and the card being played are not touched).  Always subscribed for the
+    player (a BfB can be created mid-combat by Infernal Blade).
+    """
+    if owner != "player":
+        return
+    p = state.piles
+    for pile in (p.hand, p.draw, p.discard):
+        for card in pile:
+            if card.base_id != "BloodForBlood":
+                continue
+            if card.cost_override_duration == "turn":
+                # Only the this-turn cost can be tracked here; the combat-level
+                # reduction is lost when the turn override clears (deviation).
+                card.cost_override = max(0, card.cost_override - 1)
+                continue
+            cur = card.effective_cost()
+            if cur > 0:
+                card.cost_override = cur - 1
+                card.cost_override_duration = "combat"
 
 
 @listener(Event.TURN_END, "strength_loss", subscriptions=[(POWER_SUBSCRIPTIONS, "strength_loss_eot")])
@@ -334,7 +376,12 @@ def _mayhem(state: CombatState, owner: Owner, payload: dict) -> None:
     else:
         ti = 0
     up = 1 if top_card.upgraded else 0
-    _resolve_card_effects(state, top_spec, -1, ti, up, upgrade_count=up)
+    from .cards import _CARDS_IN_PLAY
+    _CARDS_IN_PLAY.append(top_card)
+    try:
+        _resolve_card_effects(state, top_spec, -1, ti, up, upgrade_count=up)
+    finally:
+        _CARDS_IN_PLAY.pop()
     if top_spec.exhausts:
         state.piles.move_to_exhaust(top_card)
     else:

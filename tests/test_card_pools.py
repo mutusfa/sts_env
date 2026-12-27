@@ -11,30 +11,84 @@ from sts_env.combat.card_pools import (
 from sts_env.combat.cards import CardColor, Rarity
 
 
+# sts_lightspeed include/constants/CardPools.h RarityCardPool::cardBlob, the
+# first 72 entries (Ironclad): groupOffset[0] = {0, 20, 56}, groupSize[0] =
+# {20, 36, 16}.  Each entry is (C++ CardId, our card id), in C++ order.
+_CPP_IRONCLAD_CARD_BLOB: tuple[tuple[str, str], ...] = (
+    # commons [0:20]
+    ("ANGER", "Anger"), ("CLEAVE", "Cleave"), ("WARCRY", "WarCry"),
+    ("FLEX", "Flex"), ("IRON_WAVE", "IronWave"), ("BODY_SLAM", "BodySlam"),
+    ("TRUE_GRIT", "TrueGrit"), ("SHRUG_IT_OFF", "ShrugItOff"),
+    ("CLASH", "Clash"), ("THUNDERCLAP", "ThunderClap"),
+    ("POMMEL_STRIKE", "PommelStrike"), ("TWIN_STRIKE", "TwinStrike"),
+    ("CLOTHESLINE", "Clothesline"), ("ARMAMENTS", "Armaments"),
+    ("HAVOC", "Havoc"), ("HEADBUTT", "Headbutt"),
+    ("WILD_STRIKE", "WildStrike"), ("HEAVY_BLADE", "HeavyBlade"),
+    ("PERFECTED_STRIKE", "PerfectedStrike"),
+    ("SWORD_BOOMERANG", "SwordBoomerang"),
+    # uncommons [20:56]
+    ("SPOT_WEAKNESS", "SpotWeakness"), ("INFLAME", "Inflame"),
+    ("POWER_THROUGH", "PowerThrough"), ("DUAL_WIELD", "DualWield"),
+    ("INFERNAL_BLADE", "InfernalBlade"),
+    ("RECKLESS_CHARGE", "RecklessCharge"), ("HEMOKINESIS", "Hemokinesis"),
+    ("INTIMIDATE", "Intimidate"), ("BLOOD_FOR_BLOOD", "BloodForBlood"),
+    ("FLAME_BARRIER", "FlameBarrier"), ("PUMMEL", "Pummel"),
+    ("BURNING_PACT", "BurningPact"), ("METALLICIZE", "Metallicize"),
+    ("SHOCKWAVE", "ShockWave"), ("RAMPAGE", "Rampage"),
+    ("SEVER_SOUL", "SeverSoul"), ("WHIRLWIND", "Whirlwind"),
+    ("COMBUST", "Combust"), ("DARK_EMBRACE", "DarkEmbrace"),
+    ("SEEING_RED", "SeeingRed"), ("DISARM", "Disarm"),
+    ("FEEL_NO_PAIN", "FeelNoPain"), ("RAGE", "Rage"),
+    ("ENTRENCH", "Entrench"), ("SENTINEL", "Sentinel"),
+    ("BATTLE_TRANCE", "BattleTrance"), ("SEARING_BLOW", "SearingBlow"),
+    ("SECOND_WIND", "SecondWind"), ("RUPTURE", "Rupture"),
+    ("BLOODLETTING", "Bloodletting"), ("CARNAGE", "Carnage"),
+    ("DROPKICK", "Dropkick"), ("FIRE_BREATHING", "FireBreathing"),
+    ("GHOSTLY_ARMOR", "GhostArmor"), ("UPPERCUT", "Uppercut"),
+    ("EVOLVE", "Evolve"),
+    # rares [56:72]
+    ("IMMOLATE", "Immolate"), ("OFFERING", "Offering"), ("EXHUME", "Exhume"),
+    ("REAPER", "Reaper"), ("BRUTALITY", "Brutality"),
+    ("JUGGERNAUT", "Juggernaut"), ("IMPERVIOUS", "Impervious"),
+    ("BERSERK", "Berserk"), ("FIEND_FIRE", "FiendFire"),
+    ("BARRICADE", "Barricade"), ("CORRUPTION", "Corruption"),
+    ("LIMIT_BREAK", "LimitBreak"), ("FEED", "Feed"),
+    ("BLUDGEON", "Bludgeon"), ("DEMON_FORM", "DemonForm"),
+    ("DOUBLE_TAP", "DoubleTap"),
+)
+_CPP_IRONCLAD_IDS = [ours for _cpp, ours in _CPP_IRONCLAD_CARD_BLOB]
+CPP_IRONCLAD_COMMON = frozenset(_CPP_IRONCLAD_IDS[0:20])
+CPP_IRONCLAD_UNCOMMON = frozenset(_CPP_IRONCLAD_IDS[20:56])
+CPP_IRONCLAD_RARE = frozenset(_CPP_IRONCLAD_IDS[56:72])
+
+
 class TestPool:
     """Tests for the per-character, per-rarity pool query."""
 
-    def test_ironclad_common_count(self) -> None:
-        cards = pool(CardColor.RED, Rarity.COMMON)
-        assert len(cards) == 16
+    def test_cpp_blob_has_72_distinct_cards(self) -> None:
+        assert len(_CPP_IRONCLAD_CARD_BLOB) == 72
+        assert len(set(_CPP_IRONCLAD_IDS)) == 72
 
     def test_ironclad_common_members(self) -> None:
         cards = pool(CardColor.RED, Rarity.COMMON)
-        expected = {
-            "Anger", "Armaments", "Cleave", "Clothesline", "Flex", "Havoc",
-            "Headbutt", "IronWave", "PommelStrike", "ShrugItOff",
-            "SwordBoomerang", "ThunderClap", "TrueStrike", "TwinStrike",
-            "WarCry", "WildStrike",
-        }
-        assert set(cards) == expected
+        assert len(cards) == 20
+        assert set(cards) == CPP_IRONCLAD_COMMON
 
-    def test_ironclad_uncommon_count(self) -> None:
+    def test_ironclad_uncommon_members(self) -> None:
         cards = pool(CardColor.RED, Rarity.UNCOMMON)
-        assert len(cards) == 27
+        assert len(cards) == 36
+        assert set(cards) == CPP_IRONCLAD_UNCOMMON
 
-    def test_ironclad_rare_count(self) -> None:
+    def test_ironclad_rare_members(self) -> None:
         cards = pool(CardColor.RED, Rarity.RARE)
-        assert len(cards) == 12
+        assert len(cards) == 16
+        assert set(cards) == CPP_IRONCLAD_RARE
+
+    def test_true_strike_is_not_a_card(self) -> None:
+        """True Strike is not in the game; it must not be registered at all."""
+        from sts_env.combat.cards import all_specs
+
+        assert "TrueStrike" not in all_specs()
 
     def test_ironclad_basic(self) -> None:
         cards = pool(CardColor.RED, Rarity.BASIC)

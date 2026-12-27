@@ -23,7 +23,7 @@ from contextvars import ContextVar
 from dataclasses import fields as _dc_fields
 from enum import Enum, auto
 
-from .cards import play_card as _play_card, CardType, TargetType
+from .cards import play_card as _play_card, can_use_clash, CardType, TargetType
 from .player_state import PlayerState
 from .enemies import (
     Intent,
@@ -119,8 +119,13 @@ def damage_player(state: CombatState, raw_dmg: int) -> None:
         emit(state, Event.HP_LOSS, "player", hp_before=hp_before)
 
 
-def lose_hp(state: CombatState, amount: int) -> None:
-    """Reduce player HP directly, bypassing block (Decay, Regret, Pain, Blue Candle)."""
+def lose_hp(state: CombatState, amount: int, *, self_damage: bool = False) -> None:
+    """Reduce player HP directly, bypassing block (Decay, Regret, Pain, Blue Candle).
+
+    *self_damage* mirrors C++ ``Player::loseHp(..., selfDamage)``: True for HP
+    lost to the player's own cards (Hemokinesis, Bloodletting, Offering,
+    Combust, Decay, Regret, Blue Candle); Rupture only triggers on it.
+    """
     if amount <= 0:
         return
     if state.player_powers.intangible > 0:
@@ -130,7 +135,10 @@ def lose_hp(state: CombatState, amount: int) -> None:
     if state.player_hp < hp_before:
         # hp_loss_type: HP_LOSS damage type (not attack damage) — Plated Armor
         # ignores it; Runic Cube / Centennial Puzzle / Red Skull still trigger.
-        emit(state, Event.HP_LOSS, "player", hp_before=hp_before, hp_loss_type=True)
+        emit(
+            state, Event.HP_LOSS, "player",
+            hp_before=hp_before, hp_loss_type=True, self_damage=self_damage,
+        )
 
 
 def _prepare_draw_pile(cards: list[Card], rng: RNG) -> list[Card]:
@@ -359,10 +367,14 @@ class Combat:
         # the player tick is handled by _tick_player_start in the engine.
         # Enemy ticks are wired per-enemy via TURN_START events.
         # Triggered-effect and turn-boundary listeners are subscribed when active.
+        # Powers gained mid-combat by playing a card must already be wired
+        # here (nothing subscribes later); every handler guards on its stack.
         always_subscribe_player = (
             "metallicize", "plated_armor", "regen", "demon_form", "brutality", "berserk_energy",
             "strength_loss_eot", "dexterity_loss_eot",
             "no_card_block_turns", "magnetism", "mayhem",
+            "dark_embrace", "feel_no_pain", "sentinel", "juggernaut", "rage_block",
+            "combust", "rupture",
         )
         for attr, subs in POWER_SUBSCRIPTIONS.items():
             if attr in always_subscribe_player:
@@ -410,6 +422,7 @@ class Combat:
             subscribe(self._state, event, name, "player")
 
         subscribe(self._state, Event.TURN_START, "reset_turn_counters", "player")
+        subscribe(self._state, Event.HP_LOSS, "blood_for_blood", "player")
 
         # Pick initial intents for all enemies (None sentinel for Empty slots)
         self._intents: list[Intent] = []
@@ -561,6 +574,7 @@ class Combat:
         card_plays_blocked = normality_blocked or card_play_limit_reached(state)
 
         if not card_plays_blocked:
+            clash_ok = can_use_clash(state)
             for hi, card in enumerate(state.piles.hand):
                 spec = card.spec
                 playable = spec.playable or (
@@ -572,6 +586,8 @@ class Combat:
                 if effective_cost > state.energy:
                     continue
                 if entangled and spec.card_type in (CardType.SKILL, CardType.POWER):
+                    continue
+                if card.base_id == "Clash" and not clash_ok:
                     continue
                 if spec.target == TargetType.SINGLE_ENEMY:
                     for ti in live_enemy_indices:
@@ -777,6 +793,10 @@ class Combat:
                 "intangible": state.player_powers.intangible,
                 "hex": state.player_powers.hex,
                 "confused": state.player_powers.confused,
+                "rupture": state.player_powers.rupture,
+                "fire_breathing": state.player_powers.fire_breathing,
+                "evolve": state.player_powers.evolve,
+                "barricade": state.player_powers.barricade,
             },
             energy=state.energy,
             hand=hand_obs,
@@ -971,8 +991,10 @@ class Combat:
         if state.player_powers.intangible > 0:
             state.player_powers.intangible -= 1
 
-        # Start next player turn
-        state.player_block = 0
+        # Start next player turn — Barricade keeps block
+        # (BattleContext.cpp: player.hasStatus<PS::BARRICADE>() skips the wipe).
+        if not state.player_powers.barricade:
+            state.player_block = 0
         state.energy = energy_per_turn(state)
         # Apply accumulated energy loss at start of player's next turn (if any)
         if state.energy_loss_next_turn > 0:

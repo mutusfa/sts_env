@@ -129,7 +129,7 @@ class Powers:
     sharp_hide: int = 0            # Guardian: deals N damage when player plays an attack
     intangible: int = 0            # player: all damage / HP loss reduced to 1; -1 at end of round
     # --- Act 2 hallway/elite enemy powers (C++ MonsterStatusEffects.h) ---
-    barricade: bool = False        # enemy: block is not removed at start of its turn (Spheric Guardian)
+    barricade: bool = False        # block is not removed at start of turn (Spheric Guardian / Barricade card)
     flight: int = 0                # enemy: attack damage taken halved; -1 per unblocked hit (Byrd)
     malleable: int = 0             # enemy: on unblocked hit gain this much block, then +1 (Snake Plant)
     painful_stabs: bool = False    # enemy: each unblocked attack hit on the player adds a Wound (Book)
@@ -139,6 +139,11 @@ class Powers:
     draw_per_turn_bonus: int = 0   # player: extra cards drawn each turn incl. opening hand (Snecko Eye)
     minion: bool = False           # enemy: summoned minion (C++ MS::MINION)
     minion_leader: bool = False    # enemy: its death ends combat (C++ MS::MINION_LEADER)
+    # --- Ironclad powers (C++ PlayerStatusEffects.h); ``barricade`` above is
+    # shared: on the player it keeps block at the start of the turn.
+    rupture: int = 0               # player: +N Strength whenever a card makes you lose HP
+    fire_breathing: int = 0        # player: deal N to ALL enemies whenever you draw a Status/Curse
+    evolve: int = 0                # player: draw N whenever you draw a Status
 
     def tick_start_of_turn(self) -> None:
         """Decrement duration-based statuses."""
@@ -206,6 +211,24 @@ def gain_block(powers: Powers, amount: int, ignore_dexterity: bool = False) -> i
         return math.floor(total * 0.75)
     return total
 
+
+
+def damage_all_enemies(state: "CombatState", amount: int) -> None:
+    """Non-attack damage to every live enemy (C++ Actions::DamageAllEnemy).
+
+    Monster::damage: flat damage through block — no Strength / Weak /
+    Vulnerable, and no attack-only HP_LOSS triggers.  DEATH is emitted so
+    death triggers (Spore Cloud, ...) still fire.
+    """
+    from .events import Event, emit as _emit
+
+    for ei, enemy in enumerate(state.enemies):
+        if enemy.name == "Empty" or enemy.hp <= 0 or enemy.is_escaping:
+            continue
+        hp_before = enemy.hp
+        enemy.block, enemy.hp = apply_damage(max(0, amount), enemy.block, enemy.hp)
+        if enemy.hp <= 0 < hp_before:
+            _emit(state, Event.DEATH, ei, hp_before=hp_before)
 
 
 def attack_enemy(state: "CombatState", enemy: "EnemyState", base_dmg: int, enemy_index: int | None = None) -> None:

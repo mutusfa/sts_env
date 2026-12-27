@@ -38,6 +38,30 @@ def confuse_card(card: Card, rng: RNG) -> None:
     card.cost_override_duration = "combat"
 
 
+def _on_draw_powers(
+    state: "CombatState", drawn: list[Card], evolve: int, fire_breathing: int
+) -> None:
+    """Evolve / Fire Breathing triggers for the cards just drawn.
+
+    Source: CardManager.cpp CardManager::draw — a drawn STATUS queues
+    DrawCards(evolve) and DamageAllEnemy(fireBreathing); a drawn CURSE queues
+    only DamageAllEnemy(fireBreathing).  C++ queues them at the bottom; here
+    they run after the whole draw, in draw order.
+    """
+    from .cards import CardType
+    from .powers import damage_all_enemies
+
+    for card in drawn:
+        ctype = card.spec.card_type
+        if ctype == CardType.STATUS:
+            if evolve:
+                state.piles.draw_cards(evolve, state.rng, state=state)
+            if fire_breathing:
+                damage_all_enemies(state, fire_breathing)
+        elif ctype == CardType.CURSE and fire_breathing:
+            damage_all_enemies(state, fire_breathing)
+
+
 @dataclass(slots=True)
 class Piles:
     """All four card piles for one combat.
@@ -79,6 +103,10 @@ class Piles:
     ) -> list[Card]:
         """Draw up to *n* cards into hand; triggers reshuffle if needed."""
         drawn: list[Card] = []
+        # Evolve / Fire Breathing are read once per draw call (C++
+        # CardManager::draw snapshots them before the loop).
+        evolve = state.player_powers.evolve if state is not None else 0
+        fire_breathing = state.player_powers.fire_breathing if state is not None else 0
         for _ in range(n):
             if len(self.hand) >= MAX_HAND_SIZE:
                 break  # StS hand limit: further draws are skipped
@@ -92,6 +120,8 @@ class Piles:
                     confuse_card(card, rng)
                 self.hand.append(card)
                 drawn.append(card)
+        if evolve or fire_breathing:
+            _on_draw_powers(state, drawn, evolve, fire_breathing)
         return drawn
 
     def place_on_top(self, card: Card) -> None:

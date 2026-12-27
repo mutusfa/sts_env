@@ -15,10 +15,10 @@ CURSE_CARD_PLAYED_LISTENERS = ("pain_curse",)
 CURSE_EXHAUST_LISTENERS = ("necronomicurse_exhaust", "curse_of_the_bell_exhaust")
 
 
-def _lose_hp(state: "CombatState", amount: int) -> None:
+def _lose_hp(state: "CombatState", amount: int, *, self_damage: bool = False) -> None:
     from .engine import lose_hp
 
-    lose_hp(state, amount)
+    lose_hp(state, amount, self_damage=self_damage)
 
 
 @listener(Event.TURN_END, "doubt_eot", subscriptions=[])
@@ -36,7 +36,7 @@ def _decay_eot(state: CombatState, owner: Owner, payload: dict) -> None:
         return
     for card in state.piles.hand:
         if card.base_id == "Decay":
-            _lose_hp(state, 2)
+            _lose_hp(state, 2, self_damage=True)  # C++ DamagePlayer(2, true)
 
 
 @listener(Event.TURN_END, "shame_eot", subscriptions=[])
@@ -55,7 +55,7 @@ def _regret_eot(state: CombatState, owner: Owner, payload: dict) -> None:
     hand_size = len(state.piles.hand)
     for card in state.piles.hand:
         if card.base_id == "Regret":
-            _lose_hp(state, hand_size)
+            _lose_hp(state, hand_size, self_damage=True)  # C++ PlayerLoseHp(n, true)
 
 
 @listener(Event.CARD_PLAYED, "pain_curse", subscriptions=[])
