@@ -11,9 +11,7 @@ from sts_env.combat.encounters import guardian
 
 def _make_guardian(seed=42):
     """Create a Guardian combat with starter deck."""
-    combat = Combat(PlayerState(deck=IRONCLAD_STARTER), ["Guardian"], seed)
-    combat.reset()
-    return combat
+    return Combat(PlayerState(deck=IRONCLAD_STARTER), ["Guardian"], seed)
 
 
 def _play_all_attacks_and_end_turn(combat):
@@ -253,7 +251,7 @@ class TestGuardianSharpHide:
         # Manually set Sharp Hide to test the mechanic in isolation
         enemy.powers.sharp_hide = 3
         # Re-register sharp_hide listener by triggering condition subscription
-        # The combat engine should have registered it during reset
+        # The combat engine should have registered it during construction
 
         # Play an attack card
         obs = combat.observe()
@@ -457,7 +455,7 @@ class TestGuardianEncounter:
 
     def test_guardian_factory(self):
         combat = guardian(seed=42, character=PlayerState())
-        obs = combat.reset()
+        obs = combat.observe()
         assert obs.enemies[0].name == "Guardian"
         assert obs.enemies[0].hp == 240
         assert obs.enemies[0].max_hp == 240
@@ -465,20 +463,20 @@ class TestGuardianEncounter:
     def test_guardian_factory_with_custom_deck(self):
         custom_deck = ["Strike"] * 10
         combat = guardian(seed=42, character=PlayerState(deck=custom_deck, player_hp=100))
-        obs = combat.reset()
+        obs = combat.observe()
         assert obs.player_hp == 100
         assert obs.enemies[0].name == "Guardian"
 
     def test_guardian_observation_includes_mode_shift(self):
         """Observation should include mode_shift in powers dict."""
         combat = guardian(seed=42, character=PlayerState())
-        obs = combat.reset()
+        obs = combat.observe()
         assert "mode_shift" in obs.enemies[0].powers
         assert obs.enemies[0].powers["mode_shift"] == 30
 
     def test_guardian_observation_includes_sharp_hide_when_active(self):
         """Observation should include sharp_hide when Guardian has it."""
         combat = guardian(seed=42, character=PlayerState())
-        obs = combat.reset()
+        obs = combat.observe()
         # Initially 0 (not active yet)
         assert obs.enemies[0].powers.get("sharp_hide", 0) == 0
