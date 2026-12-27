@@ -103,8 +103,11 @@ def _tick_player_start(state: CombatState) -> None:
     state.player_powers.entangled = False
 
 
-def damage_player(state: CombatState, raw_dmg: int) -> None:
+def damage_player(state: CombatState, raw_dmg: int, *, self_damage: bool = False) -> None:
     """Apply damage to the player, updating block/hp and emitting HP_LOSS.
+
+    *self_damage* mirrors C++ ``Player::damage(..., selfDamage)`` (Burn):
+    blockable, and Rupture triggers on the resulting HP loss.
 
     After emit returns, callers should re-check ``state.player_hp`` to
     support Fairy-in-a-Bottle resurrection.
@@ -116,7 +119,10 @@ def damage_player(state: CombatState, raw_dmg: int) -> None:
     state.player_block = nb
     state.player_hp = nhp
     if nhp < hp_before:
-        emit(state, Event.HP_LOSS, "player", hp_before=hp_before)
+        if self_damage:
+            emit(state, Event.HP_LOSS, "player", hp_before=hp_before, self_damage=True)
+        else:
+            emit(state, Event.HP_LOSS, "player", hp_before=hp_before)
 
 
 def lose_hp(state: CombatState, amount: int, *, self_damage: bool = False) -> None:
@@ -585,7 +591,8 @@ class Combat:
                 effective_cost = card.effective_cost(state.energy)
                 if effective_cost > state.energy:
                     continue
-                if entangled and spec.card_type in (CardType.SKILL, CardType.POWER):
+                # Entangled blocks Attacks (C++ CardInstance::canUseOnAnyTarget)
+                if entangled and spec.card_type == CardType.ATTACK:
                     continue
                 if card.base_id == "Clash" and not clash_ok:
                     continue

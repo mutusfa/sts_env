@@ -49,7 +49,7 @@ def test_potion_no_energy_cost():
 
 
 def test_potion_can_be_used_when_entangled():
-    """Entangled prevents SKILL cards; potions are unaffected."""
+    """Entangled prevents Attack cards; potions are unaffected."""
     from sts_env.combat.state import CombatState
     combat = _combat_with_potions(["BlockPotion"])
     obs = combat.observe()

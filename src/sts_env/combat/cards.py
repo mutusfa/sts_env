@@ -395,6 +395,8 @@ def play_card(state: "CombatState", hand_index: int, target_index: int) -> None:
         raise ValueError(f"Card {card_id!r} is unplayable.")
     if card_id == "Clash" and not can_use_clash(state):
         raise ValueError("Clash can only be played if every card in hand is an Attack.")
+    if spec.card_type == CardType.ATTACK and state.player_powers.entangled:
+        raise ValueError("Entangled: Attacks cannot be played this turn.")
 
     # Cost calculation
     effective_cost = card.effective_cost(state.energy)
@@ -1377,14 +1379,14 @@ def _chrysalis_custom(state: "CombatState", _hi: int, _ti: int, upgraded: int) -
 
 
 def _metamorphosis_custom(state: "CombatState", _hi: int, _ti: int, upgraded: int) -> None:
-    from .card_pools import pool
-    from .cards import CardColor
-    all_attacks = pool(CardColor.RED, Rarity.COMMON) + pool(CardColor.RED, Rarity.UNCOMMON) + pool(CardColor.RED, Rarity.RARE)
-    if not all_attacks:
-        return
-    n = 3 + (1 if upgraded else 0)
+    """Shuffle 3(5) random Ironclad Attacks costing 0 this combat into the draw pile.
+
+    Source: BattleContext.cpp METAMORPHOSIS -> PutRandomCardsInDrawPile(ATTACK,
+    up ? 5 : 3), drawing from CombatTypeCardPool attacks (no Feed/Reaper).
+    """
+    n = 5 if upgraded else 3
     for _ in range(n):
-        card_id = state.rng.choice(all_attacks)
+        card_id = state.rng.choice(INFERNAL_BLADE_ATTACKS)
         c = Card(card_id, cost_override=0, cost_override_duration="combat")
         state.piles.spawn_shuffled_into_draw(c, state, state.rng)
         from .events import emit as _emit, Event
@@ -1514,9 +1516,10 @@ register("MasterOfStrategy", cost=0, card_type=S, target=NO, color=CL, rarity=RA
 register("Mayhem", cost=1, card_type=P, target=NO, color=CL, rarity=RA,
          custom=lambda s, _h, _t, u: setattr(s.player_powers, 'mayhem', 1))
 
-# Metamorphosis: Shuffle 3(4) random Attacks into your draw pile. They cost 0 this combat. Exhaust.
-register("Metamorphosis", cost=1, card_type=S, target=NO, color=CL, rarity=RA, exhausts=True,
-         custom=_metamorphosis_custom, upgrade={"cost": -1})
+# Metamorphosis: Shuffle 3(5) random Attacks into your draw pile. They cost 0 this combat. Exhaust.
+# Cost 2 both ways (Cards.h getEnergyCost).
+register("Metamorphosis", cost=2, card_type=S, target=NO, color=CL, rarity=RA, exhausts=True,
+         custom=_metamorphosis_custom)
 
 # Mind Blast: Innate. Deal damage equal to the number of cards in your draw pile
 register("MindBlast", cost=2, card_type=A, target=SE, color=CL, rarity=RA, innate=True,

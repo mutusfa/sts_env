@@ -91,7 +91,7 @@ class Powers:
     curl_up: int = 0             # enemy: on first HP damage, gain this much block (then consumed)
     angry: int = 0               # enemy: on any attack hit, gain this much strength
     spore_cloud: int = 0         # enemy: on death, apply this many Vulnerable stacks to player
-    entangled: bool = False      # player: cannot play Skill or Power cards this turn
+    entangled: bool = False      # player: cannot play Attack cards this turn
     dexterity: int = 0           # player: flat bonus to all block gains
     thorns: int = 0              # player: deal this much damage when hit unblocked
     metallicize: int = 0         # player: gain this much block at end of each player turn

@@ -667,22 +667,25 @@ def test_fungi_beast_spore_cloud_only_on_death():
 # Entangle (Red Slaver)
 # ===========================================================================
 
-def test_entangle_prevents_skill_cards():
-    """When the player is Entangled, Skill cards are not in valid_actions."""
-    combat = Combat(PlayerState(deck=["Defend"] * 5 + ["Strike"] * 5), ["RedSlaver"], 0)
-    combat.observe()
-    combat._state.player_powers.entangled = True
-    actions = combat.valid_actions()
-    # Check that Defend (a SKILL card) is never a valid play
+def test_entangle_blocks_attacks_not_skills():
+    """Entangled (C++ canUseOnAnyTarget): Attacks unplayable; Skills/Powers still fine."""
     from sts_env.combat.state import ActionType
-    for action in actions:
-        if action.action_type == ActionType.PLAY_CARD:
-            from sts_env.combat.cards import get_spec, CardType
-            card = combat._state.piles.hand[action.hand_index]
-            spec = get_spec(card.card_id)
-            assert spec.card_type != CardType.SKILL, (
-                f"Skill card {card.card_id!r} should not be playable when entangled"
-            )
+
+    combat = Combat(
+        PlayerState(deck=["Defend", "Inflame", "Strike", "Strike", "Defend"]), ["RedSlaver"], 0
+    )
+    combat._state.player_powers.entangled = True
+    played = {
+        combat._state.piles.hand[a.hand_index].card_id
+        for a in combat.valid_actions()
+        if a.action_type == ActionType.PLAY_CARD
+    }
+    assert played == {"Defend", "Inflame"}
+    strike_idx = next(
+        i for i, c in enumerate(combat._state.piles.hand) if c.card_id == "Strike"
+    )
+    with pytest.raises(ValueError, match="Entangled"):
+        combat.step(Action.play_card(strike_idx, 0))
 
 
 def test_entangle_clears_at_start_of_next_player_turn():
