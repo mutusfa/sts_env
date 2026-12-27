@@ -71,27 +71,50 @@ class EventSpec:
 # ---------------------------------------------------------------------------
 
 _EVENTS: dict[str, EventSpec] = {}
+# event_id -> acts whose "?" rooms can roll it (C++ EventPools::ActN events + shrines)
+_EVENT_ACTS: dict[str, tuple[int, ...]] = {}
+
+# Shrines are shared by every act's pool (EventPools::Act1/2/3::shrines).
+SHRINE_ACTS: tuple[int, ...] = (1, 2, 3)
 
 
-def register_event(spec: EventSpec) -> None:
+def register_event(spec: EventSpec, acts: tuple[int, ...] = (1,)) -> None:
     _EVENTS[spec.event_id] = spec
+    _EVENT_ACTS[spec.event_id] = tuple(acts)
+
+
+def event_pool(act: int) -> list[str]:
+    """Event ids that can appear in *act* (registration order)."""
+    return [k for k, acts in _EVENT_ACTS.items() if act in acts]
 
 
 def get_event(event_id: str) -> EventSpec:
     return _EVENTS[event_id]
 
 
+def random_event(
+    run_rng: "RunRNG",
+    floor: int,
+    seen_events: list[str] | None = None,
+    *,
+    act: int = 1,
+) -> EventSpec:
+    """Pick a random event from *act*'s pool, excluding already-seen events."""
+    rng = run_rng.derive("event_pick", floor)
+    exclude = set(seen_events) if seen_events else set()
+    act_keys = event_pool(act)
+    keys = [k for k in act_keys if k not in exclude]
+    if not keys:
+        # All events seen — allow repeats (shouldn't happen in normal play)
+        keys = act_keys
+    return _EVENTS[rng.choice(keys)]
+
+
 def random_act1_event(
     run_rng: "RunRNG", floor: int, seen_events: list[str] | None = None,
 ) -> EventSpec:
     """Pick a random Act 1 event, excluding already-seen events."""
-    rng = run_rng.derive("event_pick", floor)
-    exclude = set(seen_events) if seen_events else set()
-    keys = [k for k in _EVENTS if k not in exclude]
-    if not keys:
-        # All events seen — allow repeats (shouldn't happen in normal play)
-        keys = list(_EVENTS.keys())
-    return _EVENTS[rng.choice(keys)]
+    return random_event(run_rng, floor, seen_events, act=1)
 
 
 def resolve_event(
@@ -1003,7 +1026,8 @@ register_event(
             EventChoice(label="Play the memory game.", effect=lambda c, r: "Grid set up."),
             EventChoice(label="Leave.", effect=_match_and_keep_leave),
         ],
-    )
+    ),
+    acts=SHRINE_ACTS,
 )
 
 
@@ -1040,7 +1064,8 @@ register_event(
             ),
             EventChoice(label="Leave.", effect=_golden_shrine_leave),
         ],
-    )
+    ),
+    acts=SHRINE_ACTS,
 )
 
 
@@ -1069,7 +1094,8 @@ register_event(
             ),
             EventChoice(label="Leave.", effect=_transmorgrifier_leave),
         ],
-    )
+    ),
+    acts=SHRINE_ACTS,
 )
 
 
@@ -1097,7 +1123,8 @@ register_event(
             ),
             EventChoice(label="Leave.", effect=_purifier_leave),
         ],
-    )
+    ),
+    acts=SHRINE_ACTS,
 )
 
 
@@ -1123,20 +1150,21 @@ register_event(
             ),
             EventChoice(label="Leave.", effect=_upgrade_shrine_leave),
         ],
-    )
+    ),
+    acts=SHRINE_ACTS,
 )
 
 
 # --- 17. Wheel of Change ------------------------------------------------------
-# C++: roll 0–5 → gold(100), relic, full heal, Decay card, card remove, 10% HP loss
+# C++: roll 0–5 → gold(act*100), relic, full heal, Decay card, card remove, 10% HP loss
 
 def _wheel_of_change_spin(character: "Character", rng: RNG) -> str:
     roll = rng.randint(0, 5)
 
     if roll == 0:
-        # Gold: act * 100 = 100 for Act 1
-        character.gold += 100
-        return "The wheel lands on gold!  Gained 100 gold."
+        gold = character.act * 100
+        character.gold += gold
+        return f"The wheel lands on gold!  Gained {gold} gold."
 
     elif roll == 1:
         # Random relic (tier-based)
@@ -1183,5 +1211,6 @@ register_event(
         choices=[
             EventChoice(label="Spin the wheel.", effect=_wheel_of_change_spin),
         ],
-    )
+    ),
+    acts=SHRINE_ACTS,
 )

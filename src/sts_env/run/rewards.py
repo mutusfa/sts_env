@@ -86,7 +86,9 @@ def roll_card_rarity(rng: "RNG", room: Room, factor: int) -> tuple[Rarity, int]:
 
     roll = roll_d100(rng) + factor
 
-    if roll < rare_thresh:
+    # C++ returns RARE for boss rewards after consuming the roll; the pity
+    # factor (reset to 5 by the first rare) must not demote later boss cards.
+    if room == Room.BOSS or roll < rare_thresh:
         rarity = Rarity.RARE
         new_factor = 5
     elif roll < uncommon_thresh:
@@ -103,6 +105,15 @@ def roll_card_rarity(rng: "RNG", room: Room, factor: int) -> tuple[Rarity, int]:
 # Card reward generation
 # ---------------------------------------------------------------------------
 
+def upgraded_card_chance(act: int, ascension: int = 0) -> float:
+    """Chance a non-rare reward card comes pre-upgraded (C++ getUpgradedCardChance)."""
+    if act < 2:
+        return 0.0
+    if act == 2:
+        return 0.25 if ascension < 12 else 0.125
+    return 0.50 if ascension < 12 else 0.25
+
+
 def roll_card_rewards(
     rng: "RNG",
     color: CardColor = CardColor.RED,
@@ -110,8 +121,12 @@ def roll_card_rewards(
     card_rarity_factor: int = 0,
     event_bus: "RunEventBus | None" = None,
     relics: list[str] | None = None,
+    act: int = 1,
 ) -> tuple[list[str], int]:
     """Return (card_ids, new_card_rarity_factor) for one reward screen.
+
+    From Act 2 on, each non-rare card is independently pre-upgraded with
+    :func:`upgraded_card_chance` (C++ createCardReward).
 
     Mirrors C++ GameContext::createCardReward:
     - Per-slot rarity rolls using the pity counter.
@@ -128,6 +143,7 @@ def roll_card_rewards(
         num_cards = payload["count"]
 
     rewards: list[str] = []
+    rarities: list[Rarity] = []
     factor = card_rarity_factor
 
     for _ in range(num_cards):
@@ -135,6 +151,7 @@ def roll_card_rewards(
         card_pool = pool(color, rarity)
         if not card_pool:
             continue
+        rarities.append(rarity)
 
         # Re-roll until unique within this reward (C++ hasDuplicate loop).
         # Safety guard: if pool is exhausted (tiny pool), accept duplicate.
@@ -144,6 +161,17 @@ def roll_card_rewards(
             card = rng.choice(card_pool)
             attempts += 1
         rewards.append(card)
+
+    upgrade_chance = upgraded_card_chance(act)
+    if upgrade_chance > 0:
+        from ..combat.cards import apply_upgrade, is_upgradable
+
+        rewards = [
+            apply_upgrade(card)
+            if rarity != Rarity.RARE and rng.random() < upgrade_chance and is_upgradable(card)
+            else card
+            for card, rarity in zip(rewards, rarities)
+        ]
 
     if relics:
         from .relic_hooks import apply_egg_upgrade
@@ -320,8 +348,12 @@ def roll_boss_relic_choices(
 COMBAT_GOLD: dict[Room, int] = {
     Room.MONSTER: 10,
     Room.ELITE: 30,
-    Room.BOSS: 20,
 }
+
+# Boss gold is 100 ± 5 (C++ createBossCombatReward, ascension < 13).  It only
+# becomes spendable once a later act exists, so it is rolled from Act 1's boss on.
+_BOSS_GOLD_BASE = 100
+_BOSS_GOLD_SPREAD = 5
 
 
 @dataclass
@@ -341,6 +373,7 @@ def roll_combat_reward_offer(
     potion_chance: float = 0.0,
     event_bus: "RunEventBus | None" = None,
     relics: list[str] | None = None,
+    act: int = 1,
 ) -> tuple[CombatRewardOffer, int, float]:
     """Roll a complete post-combat reward offer.
 
@@ -353,6 +386,7 @@ def roll_combat_reward_offer(
         card_rarity_factor=card_rarity_factor,
         event_bus=event_bus,
         relics=relics,
+        act=act,
     )
     # One card-reward screen + one gold line (C++ Rewards counters, not card count).
     reward_screen_size = 2
@@ -363,7 +397,11 @@ def roll_combat_reward_offer(
         reward_screen_size=reward_screen_size,
         has_white_beast_statue=has_wbs,
     )
-    gold = COMBAT_GOLD.get(room, COMBAT_GOLD[Room.MONSTER])
+    if room == Room.BOSS:
+        gold_rng = run_rng.derive("gold", floor, "boss")
+        gold = _BOSS_GOLD_BASE + gold_rng.randint(-_BOSS_GOLD_SPREAD, _BOSS_GOLD_SPREAD)
+    else:
+        gold = COMBAT_GOLD.get(room, COMBAT_GOLD[Room.MONSTER])
     return (
         CombatRewardOffer(card_choices=card_choices, potion=potion, gold=gold),
         new_factor,

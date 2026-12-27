@@ -4,14 +4,14 @@ In the real game, encounter lists are pre-generated at the start of each act
 and consumed sequentially as the player enters monster/elite rooms. This avoids
 repetition and creates a natural weak→strong progression.
 
-Monster list (Act 1):
+Monster list (Act 1; Act 2 identical except 2 weak encounters):
   - 3 weak encounters (from the easy pool, no 2-back repeat)
   - 1 "first strong" encounter (with thematic constraints vs last weak)
   - 12 strong encounters (from the hard pool, no 2-back repeat)
   = 16 total
 
-Elite list (Act 1):
-  - 10 entries from {Gremlin Nob, Lagavulin, Three Sentries}
+Elite list:
+  - 10 entries from the act's elite pool (Act 1: {Gremlin Nob, Lagavulin, Three Sentries})
   - No consecutive repeats
 
 Both lists regenerate when exhausted:
@@ -23,6 +23,7 @@ Reference: sts_lightspeed/src/game/GameContext.cpp
 
 from __future__ import annotations
 
+from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
@@ -30,38 +31,70 @@ if TYPE_CHECKING:
     from .rng_streams import RunRNG
 
 # ---------------------------------------------------------------------------
-# Act 1 encounter pools
+# Per-act encounter pools
 # ---------------------------------------------------------------------------
+# Source: MonsterEncounters.h MonsterEncounterPool (weakEnemies / strongEnemies /
+# strongWeights / elites) and GameContext::generateBoss.
 
-# Weak (easy) hallway encounters — encounter_id strings matching builder.py
-WEAK_POOL: list[str] = ["cultist", "jaw_worm", "two_louses", "small_slimes"]
-WEAK_WEIGHTS: list[float] = [0.25, 0.25, 0.25, 0.25]
 
-# Strong (hard) hallway encounters
-STRONG_POOL: list[str] = [
-    "gremlin_gang",
-    "lots_of_slimes",
-    "red_slaver",
-    "exordium_thugs",
-    "exordium_wildlife",
-    "blue_slaver",
-    "looter",
-    "large_slime",
-    "three_louse",
-    "two_fungi_beasts",
-]
-STRONG_WEIGHTS: list[float] = [
-    1 / 16, 1 / 16, 1 / 16,       # uncommon: gremlin_gang, lots_of_slimes, red_slaver
-    1.5 / 16, 1.5 / 16,            # exordium_thugs, exordium_wildlife
-    2 / 16, 2 / 16, 2 / 16,        # common: blue_slaver, looter, large_slime
-    2 / 16, 2 / 16,                 # common: three_louse, two_fungi_beasts
-]
+@dataclass(frozen=True)
+class ActPools:
+    """Open-knowledge encounter pools for one act (ids match builder.py)."""
 
-# Elite encounters — display labels matching builder.py _ELITE_POOLS
-ELITE_POOL: list[str] = ["Gremlin Nob", "Lagavulin", "Three Sentries"]
+    weak: tuple[str, ...]
+    weak_weights: tuple[float, ...]
+    weak_count: int            # weak encounters generated before the strong phase
+    strong: tuple[str, ...]
+    strong_weights: tuple[float, ...]
+    elites: tuple[str, ...]
+    bosses: tuple[str, ...]
 
-# Boss encounters — encounter_id strings matching builder.py
-BOSS_POOL: list[str] = ["slime_boss", "guardian", "hexaghost"]
+
+ACT_POOLS: dict[int, ActPools] = {
+    1: ActPools(
+        weak=("cultist", "jaw_worm", "two_louses", "small_slimes"),
+        weak_weights=(0.25, 0.25, 0.25, 0.25),
+        weak_count=3,
+        strong=(
+            "gremlin_gang", "lots_of_slimes", "red_slaver",
+            "exordium_thugs", "exordium_wildlife",
+            "blue_slaver", "looter", "large_slime", "three_louse", "two_fungi_beasts",
+        ),
+        strong_weights=(
+            1 / 16, 1 / 16, 1 / 16,       # uncommon: gremlin_gang, lots_of_slimes, red_slaver
+            1.5 / 16, 1.5 / 16,            # exordium_thugs, exordium_wildlife
+            2 / 16, 2 / 16, 2 / 16,        # common: blue_slaver, looter, large_slime
+            2 / 16, 2 / 16,                # common: three_louse, two_fungi_beasts
+        ),
+        elites=("Gremlin Nob", "Lagavulin", "Three Sentries"),
+        bosses=("slime_boss", "guardian", "hexaghost"),
+    ),
+    2: ActPools(
+        weak=("spheric_guardian", "chosen", "shell_parasite", "three_byrds", "two_thieves"),
+        weak_weights=(0.2, 0.2, 0.2, 0.2, 0.2),
+        weak_count=2,
+        strong=(
+            "chosen_and_byrds", "sentry_and_sphere", "cultist_and_chosen",
+            "three_cultist", "shelled_parasite_and_fungi", "snecko",
+            "snake_plant", "centurion_and_healer",
+        ),
+        strong_weights=(
+            2 / 29, 2 / 29, 3 / 29, 3 / 29, 3 / 29, 4 / 29, 6 / 29, 6 / 29,
+        ),
+        elites=("Gremlin Leader", "Slavers", "Book of Stabbing"),
+        bosses=("automaton", "collector", "champ"),
+    ),
+}
+
+MAX_ACT = max(ACT_POOLS)
+
+# Act 1 aliases (kept for existing callers / prompts).
+WEAK_POOL: list[str] = list(ACT_POOLS[1].weak)
+WEAK_WEIGHTS: list[float] = list(ACT_POOLS[1].weak_weights)
+STRONG_POOL: list[str] = list(ACT_POOLS[1].strong)
+STRONG_WEIGHTS: list[float] = list(ACT_POOLS[1].strong_weights)
+ELITE_POOL: list[str] = list(ACT_POOLS[1].elites)
+BOSS_POOL: list[str] = list(ACT_POOLS[1].bosses)
 
 
 # ---------------------------------------------------------------------------
@@ -110,16 +143,18 @@ def _populate_monster_list(
     return result
 
 
-def _pick_first_strong(rng: RNG, existing: list[str]) -> str:
+def _pick_first_strong(rng: RNG, existing: list[str], pools: ActPools | None = None) -> str:
     """Generate the first strong encounter with thematic constraints.
 
     Matches C++ populateFirstStrongEnemy():
       - Large Slime / Lots of Slimes can't follow Small Slimes
       - Three Louse can't follow Two Louses
+    (Act 2 has no first-strong constraints.)
     """
+    pools = pools or ACT_POOLS[1]
     last = existing[-1] if existing else None
     while True:
-        pick = weighted_pick(rng, STRONG_POOL, STRONG_WEIGHTS)
+        pick = weighted_pick(rng, list(pools.strong), list(pools.strong_weights))
         if pick in ("large_slime", "lots_of_slimes") and last == "small_slimes":
             continue
         if pick == "three_louse" and last == "two_louses":
@@ -127,12 +162,12 @@ def _pick_first_strong(rng: RNG, existing: list[str]) -> str:
         return pick
 
 
-def _generate_elite_list(rng: RNG) -> list[str]:
+def _generate_elite_list(rng: RNG, elites: tuple[str, ...] | list[str] = tuple(ELITE_POOL)) -> list[str]:
     """Generate 10 elite encounters with no consecutive repeats."""
     result: list[str] = []
     while len(result) < 10:
-        idx = rng.randint(0, len(ELITE_POOL) - 1)
-        pick = ELITE_POOL[idx]
+        idx = rng.randint(0, len(elites) - 1)
+        pick = elites[idx]
         if result and pick == result[-1]:
             continue
         result.append(pick)
@@ -148,12 +183,21 @@ class EncounterQueue:
 
     Created at act start with a seeded RNG. Monster and elite encounters
     are consumed sequentially via next_monster() / next_elite().
+
+    Act 1 derives its streams from the bare domain names (unchanged from the
+    single-act implementation, so Act 1 runs stay reproducible); later acts
+    key every stream by the act number.
     """
 
-    def __init__(self, run_rng: "RunRNG") -> None:
-        self._monster_rng = run_rng.derive("monster_queue")
-        self._elite_rng = run_rng.derive("elite_queue")
-        self._boss_rng = run_rng.derive("boss")
+    def __init__(self, run_rng: "RunRNG", act: int = 1) -> None:
+        if act not in ACT_POOLS:
+            raise ValueError(f"No encounter pools for act {act}")
+        self.act = act
+        self.pools = ACT_POOLS[act]
+        keys: tuple[int, ...] = () if act == 1 else (act,)
+        self._monster_rng = run_rng.derive("monster_queue", *keys)
+        self._elite_rng = run_rng.derive("elite_queue", *keys)
+        self._boss_rng = run_rng.derive("boss", *keys)
         self.monster_list: list[str] = []
         self.monster_offset: int = 0
         self.elite_list: list[str] = []
@@ -172,41 +216,42 @@ class EncounterQueue:
         self._pick_boss()
 
     def _generate_monsters(self) -> None:
-        """Generate: 3 weak + 1 first-strong + 12 strong = 16 total."""
+        """Generate: N weak + 1 first-strong + 12 strong (N = 3 in Act 1, else 2)."""
+        p = self.pools
         self.monster_list = []
         self.monster_offset = 0
 
-        # 3 weak encounters (2-back no-repeat among themselves)
-        weak = _populate_monster_list(self._monster_rng, WEAK_POOL, WEAK_WEIGHTS, 3)
+        weak = _populate_monster_list(
+            self._monster_rng, list(p.weak), list(p.weak_weights), p.weak_count,
+        )
         self.monster_list = weak
 
-        # 1 first-strong with thematic constraints vs last weak
-        first_strong = _pick_first_strong(self._monster_rng, self.monster_list)
+        first_strong = _pick_first_strong(self._monster_rng, self.monster_list, p)
         self.monster_list.append(first_strong)
 
-        # 12 more strong (2-back no-repeat, continuing from the list)
-        strong = _populate_monster_list(
-            self._monster_rng, STRONG_POOL, STRONG_WEIGHTS, 12,
+        # 12 more strong (2-back no-repeat, continuing from the list);
+        # _populate_monster_list returns the full list (existing + new)
+        self.monster_list = _populate_monster_list(
+            self._monster_rng, list(p.strong), list(p.strong_weights), 12,
             existing=self.monster_list,
         )
-        # _populate_monster_list returns the full list (existing + new)
-        self.monster_list = strong
 
     def _generate_strong_only(self) -> None:
         """Regenerate with only strong encounters (when list exhausted)."""
+        p = self.pools
         self.monster_list = _populate_monster_list(
-            self._monster_rng, STRONG_POOL, STRONG_WEIGHTS, 12,
+            self._monster_rng, list(p.strong), list(p.strong_weights), 12,
         )
         self.monster_offset = 0
 
     def _generate_elites(self) -> None:
         """Generate 10 elite encounters (no consecutive repeats)."""
-        self.elite_list = _generate_elite_list(self._elite_rng)
+        self.elite_list = _generate_elite_list(self._elite_rng, self.pools.elites)
         self.elite_offset = 0
 
     def _pick_boss(self) -> None:
         """Randomly pick a boss from the pool."""
-        self.boss = self._boss_rng.choice(BOSS_POOL)
+        self.boss = self._boss_rng.choice(list(self.pools.bosses))
 
     # ------------------------------------------------------------------
     # Consumption
@@ -241,7 +286,7 @@ class EncounterQueue:
 
     def is_weak(self, encounter_id: str) -> bool:
         """Check if an encounter is from the weak (easy) pool."""
-        return encounter_id in WEAK_POOL
+        return encounter_id in self.pools.weak
 
     # ------------------------------------------------------------------
     # Open-knowledge helper (no hidden state)
@@ -292,17 +337,21 @@ class EncounterQueue:
             "boss": "hexaghost",
         }
         """
+        p = self.pools
+        weak_pool = list(p.weak)
+        strong_pool = list(p.strong)
+
         # --- Hallway monsters ---
-        weak_seen = [e for e in hallway_seen if e in WEAK_POOL]
-        still_in_weak_phase = len(weak_seen) < 3
+        weak_seen = [e for e in hallway_seen if e in p.weak]
+        still_in_weak_phase = len(weak_seen) < p.weak_count
 
         if still_in_weak_phase and hallway_seen:
             # 2-back no-repeat: exclude last 2 seen
             exclude = set(hallway_seen[-2:])
-            possible_weak = [e for e in WEAK_POOL if e not in exclude]
+            possible_weak = [e for e in weak_pool if e not in exclude]
         elif still_in_weak_phase:
             # No hallway fights yet — full weak pool is possible
-            possible_weak = list(WEAK_POOL)
+            possible_weak = list(weak_pool)
         else:
             possible_weak: list[str] = []
 
@@ -310,40 +359,39 @@ class EncounterQueue:
             # Strong pool: 2-back no-repeat from ALL seen (weak+strong)
             exclude_strong = set(hallway_seen[-2:])
 
-            # If the last weak fight was small_slimes, apply thematic constraint
-            # on the first-strong entry: large_slime and lots_of_slimes excluded.
-            # After the first-strong, this constraint no longer applies.
+            # Act 1 first-strong thematic constraints (populateFirstStrongEnemy):
+            # after small_slimes, large_slime and lots_of_slimes are excluded;
+            # after two_louses, three_louse is. Later acts have none.
             strong_seen_count = len(
-                [e for e in hallway_seen if e not in WEAK_POOL]
+                [e for e in hallway_seen if e not in p.weak]
             )
-            if strong_seen_count == 0 and len(weak_seen) == 3:
-                # Next fight is first-strong — check thematic constraints
+            if strong_seen_count == 0 and len(weak_seen) == p.weak_count:
                 last_weak = hallway_seen[-1] if hallway_seen else None
                 if last_weak == "small_slimes":
                     exclude_strong.update(
                         e for e in ("large_slime", "lots_of_slimes")
-                        if e in STRONG_POOL
+                        if e in strong_pool
                     )
                 if last_weak == "two_louses":
                     exclude_strong.update(
                         e for e in ("three_louse",)
-                        if e in STRONG_POOL
+                        if e in strong_pool
                     )
 
             possible_strong = [
-                e for e in STRONG_POOL if e not in exclude_strong
+                e for e in strong_pool if e not in exclude_strong
             ]
         else:
             # No hallway fights seen yet — next is from weak pool, but also
             # list full strong pool for reference
-            possible_strong = list(STRONG_POOL)
+            possible_strong = list(strong_pool)
 
         # --- Elites: no consecutive repeat ---
         if elites_seen:
             last_elite = elites_seen[-1]
-            possible_elite = [e for e in ELITE_POOL if e != last_elite]
+            possible_elite = [e for e in p.elites if e != last_elite]
         else:
-            possible_elite = list(ELITE_POOL)
+            possible_elite = list(p.elites)
 
         return {
             "monster_weak": possible_weak,

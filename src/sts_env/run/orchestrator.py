@@ -1,10 +1,11 @@
-"""Run orchestrator for Act 1 — chains rooms into a full run.
+"""Run orchestrator — chains rooms and acts into a full run.
 
 Defines the seam between the game engine and an external agent:
 
 * :class:`RunAgentProtocol` — duck-typed interface an agent must satisfy.
 * :class:`FloorObserver` — optional hook for per-floor observability.
-* :func:`run_act1` — the top-level entry point.
+* :func:`run_game` — the top-level entry point (acts 1..final_act);
+  :func:`run_act1` is the Act-1-only wrapper.
 
 All game-state mutations (relic effects, reward rolling, rest execution) live
 here. The agent is only asked to *make decisions*; it never touches state
@@ -20,9 +21,9 @@ from typing import TYPE_CHECKING, Any, Iterator, Protocol, runtime_checkable
 
 from .character import Character
 from .changelog import RoomRecord
-from .map import generate_act1_map, get_encounter_for_room, RoomType
+from .map import generate_map, get_encounter_for_room, RoomType
 from .rooms import RestChoice, RestResult, rest_heal, rest_upgrade, _best_upgrade_target
-from .events import random_act1_event, resolve_event
+from .events import random_event, resolve_event
 from .shop import generate_shop
 from .treasure import open_treasure
 from .neow import roll_neow_options, apply_neow
@@ -63,7 +64,10 @@ class PotionRecord:
 
 @dataclass
 class RunResult:
-    """Result of a completed (or failed) Act 1 run."""
+    """Result of a completed (or failed) run.
+
+    ``victory`` means the boss of ``final_act`` was beaten.
+    """
 
     victory: bool
     floors_cleared: int
@@ -79,6 +83,8 @@ class RunResult:
     potion_log: list[PotionRecord] = field(default_factory=list)
     combat_log: list[str] = field(default_factory=list)
     room_log: list[RoomRecord] = field(default_factory=list)
+    final_act: int = 1
+    acts_cleared: int = 0
 
 
 # ---------------------------------------------------------------------------
@@ -279,14 +285,15 @@ class FloorObserver(Protocol):
 # ---------------------------------------------------------------------------
 
 
-def run_act1(
+def run_game(
     seed: int,
     agent: RunAgentProtocol,
     *,
+    final_act: int = 2,
     use_map: bool = True,
     observer: FloorObserver | None = None,
 ) -> RunResult:
-    """Run a full Act 1 scenario.
+    """Run acts 1..``final_act``; victory = beating ``final_act``'s boss.
 
     Parameters
     ----------
@@ -295,17 +302,24 @@ def run_act1(
     agent:
         Object satisfying :class:`RunAgentProtocol` — provides both battle
         execution and all strategic decisions.
+    final_act:
+        Last act to play (1 or 2).  Between acts the boss relic is chosen
+        after the boss fight and the player heals to full on entering the
+        next act.
     use_map:
-        If True (default), generate a branching 15-floor map.
-        If False, use the old fixed 8-floor linear encounter list.
+        If True (default), generate a branching 15-floor map per act.
+        If False, use the old fixed 8-floor linear encounter list (Act 1 only).
     observer:
         Optional :class:`FloorObserver` for per-floor instrumentation
         (e.g. MLflow spans). Defaults to a no-op.
-
-    Returns
-    -------
-    :class:`RunResult`
     """
+    from .encounter_queue import MAX_ACT
+
+    if not 1 <= final_act <= MAX_ACT:
+        raise ValueError(f"final_act must be in 1..{MAX_ACT}, got {final_act}")
+    if not use_map and final_act != 1:
+        raise ValueError("use_map=False (linear scenario) only supports final_act=1")
+
     character = Character.ironclad()
     run_rng = RunRNG(seed)
     neow_rng = run_rng.derive("neow")
@@ -325,16 +339,27 @@ def run_act1(
             run_rng,
             observer=observer,
             neow_record=neow_record,
+            final_act=final_act,
         )
-    else:
-        return _run_linear(
-            seed,
-            agent,
-            character,
-            run_rng,
-            observer=observer,
-            neow_record=neow_record,
-        )
+    return _run_linear(
+        seed,
+        agent,
+        character,
+        run_rng,
+        observer=observer,
+        neow_record=neow_record,
+    )
+
+
+def run_act1(
+    seed: int,
+    agent: RunAgentProtocol,
+    *,
+    use_map: bool = True,
+    observer: FloorObserver | None = None,
+) -> RunResult:
+    """Run Act 1 only (victory = beating the Act 1 boss); see :func:`run_game`."""
+    return run_game(seed, agent, final_act=1, use_map=use_map, observer=observer)
 
 
 def _normalize_map_edge(floor: int, edge: int | tuple[int, int]) -> tuple[int, int]:
@@ -367,6 +392,23 @@ def _agent_remaining_path(
 # ---------------------------------------------------------------------------
 
 
+def act_floor_offset(act: int) -> int:
+    """Absolute-floor offset of *act*'s map row 0 (floor keys are 0-indexed).
+
+    Act 1 rows 0..15 are floors 1..16.  Each later act starts after the
+    previous boss row plus the boss-relic room (C++ ``enterBossTreasureRoom``
+    increments ``floorNum``), so Act 2 row 0 is floor 18.
+    """
+    return 17 * (act - 1)
+
+
+def _transition_to_act(character: Character, act: int) -> None:
+    """Enter *act*: heal to full (C++ transitionToAct, ascension < 5)."""
+    character.act = act
+    character.map_x = None
+    character.player_hp = character.player_max_hp
+
+
 def _run_map(
     seed: int,
     agent: RunAgentProtocol,
@@ -375,11 +417,63 @@ def _run_map(
     *,
     observer: FloorObserver | None,
     neow_record: RoomRecord,
+    final_act: int = 1,
 ) -> RunResult:
-    sts_map = generate_act1_map(seed)
-    encounter_queue = EncounterQueue(run_rng)
+    result = RunResult(
+        victory=False,
+        floors_cleared=0,
+        total_floors=0,
+        final_hp=character.player_hp,
+        max_hp=character.player_max_hp,
+        damage_taken_total=0,
+        max_hp_gained_total=0,
+        final_act=final_act,
+    )
+    result.room_log.append(neow_record)
 
-    # Track encounters seen by the player (open knowledge)
+    for act in range(1, final_act + 1):
+        if act > 1:
+            _transition_to_act(character, act)
+            log.info(
+                "ACT %d: healed to %d/%d",
+                act,
+                character.player_hp,
+                character.player_max_hp,
+            )
+        if not _run_act(
+            act,
+            seed,
+            agent,
+            character,
+            run_rng,
+            result,
+            observer=observer,
+        ):
+            return result
+        result.acts_cleared = act
+
+    result.victory = True
+    result.final_hp = character.player_hp
+    result.max_hp = character.player_max_hp
+    return result
+
+
+def _run_act(
+    act: int,
+    seed: int,
+    agent: RunAgentProtocol,
+    character: Character,
+    run_rng: RunRNG,
+    result: RunResult,
+    *,
+    observer: FloorObserver | None,
+) -> bool:
+    """Play one act's map through its boss.  Returns False if the player died."""
+    sts_map = generate_map(seed, act=act)
+    encounter_queue = EncounterQueue(run_rng, act=act)
+    floor_offset = act_floor_offset(act)
+
+    # Track encounters seen by the player (open knowledge, per act)
     hallway_seen: list[str] = []
     elites_seen: list[str] = []
 
@@ -392,20 +486,10 @@ def _run_map(
 
     current = agent.pick_branch(sts_map, character, None, seed)
 
-    result = RunResult(
-        victory=False,
-        floors_cleared=0,
-        total_floors=0,
-        final_hp=character.player_hp,
-        max_hp=character.player_max_hp,
-        damage_taken_total=0,
-        max_hp_gained_total=0,
-    )
-    result.room_log.append(neow_record)
-
     step_idx = 0
     while True:
         floor_num, x_pos = current
+        fkey = floor_offset + floor_num
         path.append(current)
         if hasattr(agent, "on_map_step"):
             agent.on_map_step(current)
@@ -420,7 +504,7 @@ def _run_map(
             )
             break
 
-        character.floor = floor_num + 1
+        character.floor = fkey + 1
         character.map_x = x_pos
         room_type = node.room_type
 
@@ -430,7 +514,7 @@ def _run_map(
         room_type_str = room_type.name.lower()
 
         died = False
-        with _floor_scope(observer, floor_num + 1, room_type_str, character) as attrs:
+        with _floor_scope(observer, fkey + 1, room_type_str, character) as attrs:
             room_before = character.snapshot_for_log()
 
             if room_type == RoomType.REST:
@@ -443,7 +527,7 @@ def _run_map(
                 if rest_result.choice == RestChoice.REST:
                     log.info(
                         "FLOOR %d REST: healed %d HP (hp=%d/%d)",
-                        floor_num + 1,
+                        fkey + 1,
                         rest_result.hp_healed,
                         character.player_hp,
                         character.player_max_hp,
@@ -454,7 +538,7 @@ def _run_map(
                 else:
                     log.info(
                         "FLOOR %d REST: upgraded %s (hp=%d/%d)",
-                        floor_num + 1,
+                        fkey + 1,
                         rest_result.card_upgraded,
                         character.player_hp,
                         character.player_max_hp,
@@ -472,16 +556,18 @@ def _run_map(
                 result.max_hp = character.player_max_hp
 
             elif room_type == RoomType.EVENT:
-                event = random_act1_event(run_rng, floor_num, character.seen_events)
+                event = random_event(
+                    run_rng, fkey, character.seen_events, act=act
+                )
                 character.seen_events.append(event.event_id)
-                log.info("FLOOR %d EVENT: %s", floor_num + 1, event.event_id)
+                log.info("FLOOR %d EVENT: %s", fkey + 1, event.event_id)
 
                 # Set up multi-phase event state if needed
                 if event.multi_phase and event.event_id == "Dead Adventurer":
                     from .events import _da_state, dead_adventurer_setup
 
                     _da_state.clear()
-                    _da_state.update(dead_adventurer_setup(run_rng, floor_num))
+                    _da_state.update(dead_adventurer_setup(run_rng, fkey))
                 elif event.multi_phase and event.event_id == "Scrap Ooze":
                     from .events import _ooze_state, _scrap_ooze_setup
 
@@ -512,7 +598,7 @@ def _run_map(
                         choice_idx,
                         character,
                         run_rng,
-                        floor_num,
+                        fkey,
                         phase=event_phase,
                     )
                     log.info("  Event result: %s", desc)
@@ -535,7 +621,7 @@ def _run_map(
                             match_and_keep_extra_context,
                         )
 
-                        match_and_keep_setup_for_floor(character, run_rng, floor_num)
+                        match_and_keep_setup_for_floor(character, run_rng, fkey)
                         mk_context = match_and_keep_extra_context()
 
                         _noop: EventChoice = EventChoice(
@@ -637,7 +723,7 @@ def _run_map(
                             from .events import transform_card
 
                             new_card = transform_card(
-                                character, card, run_rng, floor_num
+                                character, card, run_rng, fkey
                             )
                             log.info("  Card transformed: %s -> %s", card, new_card)
                         else:
@@ -686,7 +772,7 @@ def _run_map(
                                 combat_enc_id = da_st["combat_encounter_id"]
 
                         if combat_enc_id:
-                            combat_seed = run_rng.combat_seed(floor_num)
+                            combat_seed = run_rng.combat_seed(fkey)
                             combat = builder.build_combat(
                                 combat_enc_type,
                                 combat_enc_id,
@@ -706,14 +792,14 @@ def _run_map(
                                 if e.name != "Empty"
                             )
                             result.combat_log.append(
-                                f"FLOOR {floor_num + 1} (event_combat/{combat_enc_id}): "
+                                f"FLOOR {fkey + 1} (event_combat/{combat_enc_id}): "
                                 f"enemies=[{event_enemies_str}] damage={damage} turns={obs.turn} "
                                 f"outcome={'died' if obs.player_dead else 'won'}"
                             )
                             if obs.player_dead:
                                 log.info(
                                     "FLOOR %d EVENT COMBAT (%s): DIED (damage=%d)",
-                                    floor_num + 1,
+                                    fkey + 1,
                                     combat_enc_id,
                                     damage,
                                 )
@@ -733,7 +819,7 @@ def _run_map(
 
                                 log.info(
                                     "FLOOR %d EVENT COMBAT (%s): WON (damage=%d, hp=%d/%d)",
-                                    floor_num + 1,
+                                    fkey + 1,
                                     combat_enc_id,
                                     damage,
                                     character.player_hp,
@@ -751,7 +837,7 @@ def _run_map(
                                         if da_st.get("combat_relic_reward"):
                                             relic = roll_elite_relic(
                                                 run_rng.derive(
-                                                    "relic", floor_num, "event_elite"
+                                                    "relic", fkey, "event_elite"
                                                 ),
                                                 owned=character.relics,
                                             )
@@ -762,7 +848,7 @@ def _run_map(
 
                                 # Apply Mushrooms bonus rewards (gold + Odd Mushroom relic)
                                 if event.event_id == "Hypnotizing Colored Mushrooms":
-                                    gold_rng = run_rng.derive("gold", floor_num, "mushrooms")
+                                    gold_rng = run_rng.derive("gold", fkey, "mushrooms")
                                     gold_reward = gold_rng.randint(20, 30)
                                     character.gold += gold_reward
                                     character.add_relic("Odd Mushroom")
@@ -779,7 +865,7 @@ def _run_map(
                                     combat_seed,
                                     run_rng,
                                     agent,
-                                    reward_floor=floor_num + 1,
+                                    reward_floor=fkey + 1,
                                     sts_map=sts_map,
                                     current_position=(floor_num, x_pos),
                                     remaining_path=_agent_remaining_path(
@@ -790,6 +876,7 @@ def _run_map(
                                         path,
                                         step_idx,
                                     ),
+                                    act=act,
                                 )
 
                     # Check if multi-phase event should continue
@@ -820,16 +907,16 @@ def _run_map(
                 result.floors_cleared += 1
 
             elif room_type == RoomType.SHOP:
-                log.info("FLOOR %d SHOP", floor_num + 1)
-                shop_inv = generate_shop(run_rng, floor_num, character)
+                log.info("FLOOR %d SHOP", fkey + 1)
+                shop_inv = generate_shop(run_rng, fkey, character)
                 agent.shop(shop_inv, character)
                 result.encounter_types.append("shop")
                 result.damage_per_floor.append(0)
                 result.floors_cleared += 1
 
             elif room_type == RoomType.TREASURE:
-                log.info("FLOOR %d TREASURE", floor_num + 1)
-                tres = open_treasure(character, run_rng, floor_num)
+                log.info("FLOOR %d TREASURE", fkey + 1)
+                tres = open_treasure(character, run_rng, fkey)
                 log.info("  Found %d gold and %s", tres.gold_found, tres.relic_found)
                 attrs.update(
                     {
@@ -847,7 +934,7 @@ def _run_map(
                 if encounter_id is None:
                     log.warning(
                         "FLOOR %d %s: no encounter assigned, skipping",
-                        floor_num + 1,
+                        fkey + 1,
                         room_type.name,
                     )
                 else:
@@ -861,7 +948,7 @@ def _run_map(
                     elif room_type == RoomType.ELITE:
                         elites_seen.append(encounter_id)
 
-                    combat_seed = run_rng.combat_seed(floor_num)
+                    combat_seed = run_rng.combat_seed(fkey)
                     combat = builder.build_combat(
                         encounter_type,
                         encounter_id,
@@ -889,7 +976,7 @@ def _run_map(
                         }
                     )
                     result.combat_log.append(
-                        f"FLOOR {floor_num + 1} ({encounter_type}/{encounter_id}): "
+                        f"FLOOR {fkey + 1} ({encounter_type}/{encounter_id}): "
                         f"enemies=[{enemies_str}] damage={damage} turns={obs.turn} "
                         f"outcome={'died' if obs.player_dead else 'won'}"
                     )
@@ -897,7 +984,7 @@ def _run_map(
                     if obs.player_dead:
                         log.info(
                             "FLOOR %d (%s/%s): DIED (damage=%d)",
-                            floor_num + 1,
+                            fkey + 1,
                             encounter_type,
                             encounter_id,
                             damage,
@@ -916,7 +1003,7 @@ def _run_map(
 
                         log.info(
                             "FLOOR %d (%s/%s): WON (damage=%d, hp=%d/%d)",
-                            floor_num + 1,
+                            fkey + 1,
                             encounter_type,
                             encounter_id,
                             damage,
@@ -931,7 +1018,7 @@ def _run_map(
                             combat_seed,
                             run_rng,
                             agent,
-                            reward_floor=floor_num + 1,
+                            reward_floor=fkey + 1,
                             sts_map=sts_map,
                             current_position=(floor_num, x_pos),
                             remaining_path=_agent_remaining_path(
@@ -942,21 +1029,22 @@ def _run_map(
                                 path,
                                 step_idx,
                             ),
+                            act=act,
                         )
 
                         result.floors_cleared += 1
 
             room_record = character.finish_room(
                 room_before,
-                floor=floor_num + 1,
+                floor=fkey + 1,
                 room_type=room_type_str,
             )
             result.room_log.append(room_record)
             attrs["character_changes"] = room_record.changes
 
         if died:
-            result.total_floors = len(path)
-            return result
+            result.total_floors += len(path)
+            return False
 
         step_idx += 1
         if node.room_type == RoomType.BOSS or not node.edges:
@@ -966,11 +1054,10 @@ def _run_map(
         else:
             current = agent.pick_branch(sts_map, character, (floor_num, x_pos), seed)
 
-    result.total_floors = len(path)
-    result.victory = True
+    result.total_floors += len(path)
     result.final_hp = character.player_hp
     result.max_hp = character.player_max_hp
-    return result
+    return True
 
 
 # ---------------------------------------------------------------------------
@@ -1196,6 +1283,7 @@ def _apply_combat_rewards(
     sts_map: StSMap | None = None,
     current_position: tuple[int, int] | None = None,
     remaining_path: list[tuple[int, int]] | None = None,
+    act: int = 1,
 ) -> None:
     """Roll and apply post-combat rewards, delegating card pick to the agent."""
     room = (
@@ -1214,6 +1302,7 @@ def _apply_combat_rewards(
         potion_chance=character.potion_chance,
         event_bus=character.event_bus,
         relics=character.relics,
+        act=act,
     )
     character.card_rarity_factor = new_factor
     character.potion_chance = new_potion_chance

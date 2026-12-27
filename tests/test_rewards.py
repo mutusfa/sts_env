@@ -262,7 +262,31 @@ class TestCombatGold:
     def test_all_rooms_have_gold_values(self) -> None:
         assert Room.MONSTER in COMBAT_GOLD
         assert Room.ELITE in COMBAT_GOLD
-        assert Room.BOSS in COMBAT_GOLD
+
+    def test_boss_gold_is_100_plus_minus_5(self) -> None:
+        golds = {
+            roll_combat_reward_offer(RunRNG(seed), 15, Room.BOSS)[0].gold
+            for seed in range(200)
+        }
+        assert min(golds) >= 95 and max(golds) <= 105
+        assert len(golds) > 1
+
+    def test_act2_upgrades_some_non_rare_cards(self) -> None:
+        upgraded_rare = 0
+        upgraded = 0
+        for seed in range(300):
+            cards, _ = roll_card_rewards(RNG(seed), room=Room.MONSTER, act=2)
+            upgraded += sum(c.endswith("+") for c in cards)
+            boss, _ = roll_card_rewards(RNG(seed), room=Room.BOSS, act=2)
+            upgraded_rare += sum(c.endswith("+") for c in boss)
+        # ~25% of 900 cards; rares (all boss cards) are never pre-upgraded
+        assert 150 < upgraded < 300
+        assert upgraded_rare == 0
+
+    def test_act1_never_pre_upgrades(self) -> None:
+        for seed in range(100):
+            cards, _ = roll_card_rewards(RNG(seed), room=Room.MONSTER, act=1)
+            assert not any(c.endswith("+") for c in cards)
 
     def test_elite_more_gold_than_monster(self) -> None:
         assert COMBAT_GOLD[Room.ELITE] > COMBAT_GOLD[Room.MONSTER]
@@ -285,7 +309,7 @@ class TestCombatRewardOffer:
         assert len(offer.card_choices) == 3
 
     def test_offer_gold_matches_combat_gold_constant(self) -> None:
-        for room in (Room.MONSTER, Room.ELITE, Room.BOSS):
+        for room in (Room.MONSTER, Room.ELITE):
             offer, _, _ = roll_combat_reward_offer(RunRNG(0), 0, room)
             assert offer.gold == COMBAT_GOLD[room]
 
@@ -297,9 +321,14 @@ class TestCombatRewardOffer:
         offer, _, _ = roll_combat_reward_offer(RunRNG(42), 0, Room.ELITE)
         assert offer.gold == COMBAT_GOLD[Room.ELITE]
 
-    def test_boss_offer_has_correct_gold(self, rng: RNG) -> None:
-        offer, _, _ = roll_combat_reward_offer(RunRNG(42), 0, Room.BOSS)
-        assert offer.gold == COMBAT_GOLD[Room.BOSS]
+    def test_boss_cards_all_rare_even_after_pity_reset(self) -> None:
+        from sts_env.combat.card_pools import pool
+        from sts_env.combat.cards import CardColor, Rarity
+
+        rares = set(pool(CardColor.RED, Rarity.RARE))
+        for seed in range(200):
+            cards, _ = roll_card_rewards(RNG(seed), room=Room.BOSS)
+            assert set(cards) <= rares
 
     def test_factor_propagated(self) -> None:
         """new_card_rarity_factor must equal what roll_card_rewards would return."""

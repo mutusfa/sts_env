@@ -674,13 +674,20 @@ def _assign_rooms(nodes: dict[int, dict[int, MapNode]], rng: RNG, ascension: int
 # ---------------------------------------------------------------------------
 
 def generate_act1_map(seed: int, ascension: int = 0) -> StSMap:
-    """Generate an Act 1 map with 15 floors (0..14), boss at floor 15, 7 columns.
+    """Generate the Act 1 map (see :func:`generate_map`)."""
+    return generate_map(seed, act=1, ascension=ascension)
+
+
+def generate_map(seed: int, act: int = 1, ascension: int = 0) -> StSMap:
+    """Generate an act map with 15 floors (0..14), boss at floor 15, 7 columns.
 
     Faithfully implements the sts_lightspeed map generation algorithm
     for rows 0..14, then adds a boss node at (15, 3) connected from
-    all reachable rest nodes on row 14.
+    all reachable rest nodes on row 14.  Acts 1–3 share the generator;
+    each act draws from its own RNG stream (C++ ``Map::fromSeed`` offsets the
+    map seed by act).  Act 1 keeps the bare ``"map"`` stream.
     """
-    rng = RunRNG(seed).derive("map")
+    rng = RunRNG(seed).derive("map") if act == 1 else RunRNG(seed).derive("map", act)
 
     # Create 7x15 grid of nodes (rows 0..14)
     nodes: dict[int, dict[int, MapNode]] = {}

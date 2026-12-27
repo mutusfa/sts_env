@@ -33,7 +33,9 @@ class Character(PlayerState):
     fields that are irrelevant to the combat layer.
 
     Attributes:
-        floor: Current floor number (1-indexed).
+        act: Current act (1-indexed).
+        floor: Current absolute floor number (1-indexed; Act 1 = 1..16,
+            Act 2 = 18..33 — floor 17 is the Act 1 boss-relic room).
         map_x: Horizontal map column at the current floor (0-indexed), or
             ``None`` before the first floor is entered.
         seen_events: Events already encountered this run.
@@ -42,6 +44,7 @@ class Character(PlayerState):
             ``GameContext::cardRarityFactor``.
     """
 
+    act: int = 1
     floor: int = 0
     map_x: int | None = None
     seen_events: list[str] = field(default_factory=list)
@@ -130,6 +133,7 @@ class Character(PlayerState):
         return (
             f"HP={self.player_hp}/{self.player_max_hp} "
             f"Gold={self.gold} "
+            f"Act={self.act} "
             f"Floor={self.floor} "
             f"Deck({len(self.deck)}) "
             f"Potions{self.potions} "
@@ -145,6 +149,7 @@ class Character(PlayerState):
             "potions": list(self.potions),
             "max_potion_slots": self.max_potion_slots,
             "gold": self.gold,
+            "act": self.act,
             "floor": self.floor,
             "map_x": self.map_x,
             "relics": list(self.relics),
