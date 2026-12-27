@@ -25,6 +25,16 @@ from .bus import RunEventBus, RunEvent, wire_relics as _wire_relics
 from .changelog import CharacterSnapshot, RoomRecord, finish_room, snapshot_from_character
 
 
+def act_floor_offset(act: int) -> int:
+    """Absolute-floor offset of *act*'s map row 0 (floor keys are 0-indexed).
+
+    Act 1 rows 0..15 are floors 1..16.  Each later act starts after the
+    previous boss row plus the boss-relic room (C++ ``enterBossTreasureRoom``
+    increments ``floorNum``), so Act 2 row 0 is floor 18.
+    """
+    return 17 * (act - 1)
+
+
 @dataclass
 class Character(PlayerState):
     """Player state carried across the strategic layer of a run.
@@ -60,6 +70,13 @@ class Character(PlayerState):
         """Wire relic event handlers for starting relics."""
         _wire_relics(self.event_bus, self.relics)
 
+    @property
+    def map_position(self) -> tuple[int, int] | None:
+        """``(row, x)`` on the current act's map, or None before the first room."""
+        if self.map_x is None:
+            return None
+        return (self.floor - 1 - act_floor_offset(self.act), self.map_x)
+
     # ------------------------------------------------------------------
     # Factory methods
     # ------------------------------------------------------------------
@@ -81,19 +98,43 @@ class Character(PlayerState):
         self.deck.append(final_id)
         self.event_bus.emit(RunEvent.CARD_ADDED, character=self, card_id=final_id)
 
-    def add_relic(self, relic_id: str) -> None:
-        """Add a relic and wire its event handlers into the bus."""
+    def add_relic(self, relic_id: str, *, rng: "RNG | None" = None) -> None:
+        """Add a relic and wire its event handlers into the bus.
+
+        *rng* feeds random on-obtain effects (Pandora's Box, Calling Bell,
+        Tiny House); callers in the run layer should pass
+        ``run_rng.derive(...)``.  Decision-requiring pickups (Astrolabe,
+        Empty Cage, Tiny House's card) are handled by the orchestrator.
+        """
         from .relic_state import init_relic_on_obtain
 
         self.relics.append(relic_id)
         init_relic_on_obtain(relic_id, self)
         from .relic_hooks import apply_relic_on_obtain
 
-        apply_relic_on_obtain(self, relic_id)
+        apply_relic_on_obtain(self, relic_id, rng=rng)
         _wire_relics(self.event_bus, [relic_id])
 
+    def gain_gold(self, amount: int) -> None:
+        """Gain gold and fire ``GOLD_GAINED`` (Bloody Idol heals on it)."""
+        # Ectoplasm: "You can no longer gain Gold" (C++ obtainGold early-out,
+        # before Bloody Idol).  Losing/spending gold is unaffected.
+        if amount <= 0 or "Ectoplasm" in self.relics:
+            return
+        self.gold += amount
+        self.event_bus.emit(RunEvent.GOLD_GAINED, character=self, amount=amount)
+
+    def can_obtain_potions(self) -> bool:
+        """False with Sozu ("You can no longer obtain potions")."""
+        return "Sozu" not in self.relics
+
     def add_potion(self, potion_id: str) -> None:
-        """Add a potion if a slot is available, otherwise discard it."""
+        """Add a potion if a slot is available, otherwise discard it.
+
+        Sozu blocks every potion gain (C++ obtainPotion early-out).
+        """
+        if not self.can_obtain_potions():
+            return
         if len(self.potions) < self.max_potion_slots:
             self.potions.append(potion_id)
         # else: potion is discarded (no slot available)

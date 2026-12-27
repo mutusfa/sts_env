@@ -6,7 +6,7 @@ from sts_env.run.builder import _ENCOUNTER_FACTORY_MAP
 from sts_env.run.encounter_queue import ACT_POOLS, EncounterQueue
 from sts_env.run.events import event_pool
 from sts_env.run.map import generate_map
-from sts_env.run.orchestrator import act_floor_offset
+from sts_env.run.character import Character, act_floor_offset
 from sts_env.run.rng_streams import RunRNG
 
 
@@ -48,6 +48,15 @@ def test_floor_offsets_skip_boss_relic_room() -> None:
     assert act_floor_offset(1) == 0
     # Act 1 rows 0..15 are floors 1..16; floor 17 is the boss-relic room.
     assert act_floor_offset(2) + 1 == 18
+
+
+def test_map_position_is_act_relative() -> None:
+    c = Character.ironclad()
+    assert c.map_position is None
+    c.act, c.floor, c.map_x = 2, 18, 4
+    assert c.map_position == (0, 4)
+    c.act, c.floor, c.map_x = 1, 16, 3
+    assert c.map_position == (15, 3)
 
 
 def test_shrines_shared_but_act1_events_not_in_act2() -> None:

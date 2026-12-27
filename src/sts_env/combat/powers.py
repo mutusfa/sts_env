@@ -127,6 +127,18 @@ class Powers:
     combust_dmg: int = 0           # Combust: total damage dealt to all enemies per turn
     mode_shift: int = 0            # Guardian: damage threshold before entering defensive mode
     sharp_hide: int = 0            # Guardian: deals N damage when player plays an attack
+    intangible: int = 0            # player: all damage / HP loss reduced to 1; -1 at end of round
+    # --- Act 2 hallway/elite enemy powers (C++ MonsterStatusEffects.h) ---
+    barricade: bool = False        # enemy: block is not removed at start of its turn (Spheric Guardian)
+    flight: int = 0                # enemy: attack damage taken halved; -1 per unblocked hit (Byrd)
+    malleable: int = 0             # enemy: on unblocked hit gain this much block, then +1 (Snake Plant)
+    painful_stabs: bool = False    # enemy: each unblocked attack hit on the player adds a Wound (Book)
+    # --- Act 2 player debuffs ---
+    hex: bool = False              # player: playing a non-Attack card shuffles a Dazed into draw (Chosen)
+    confused: bool = False         # player: drawn cards get a random cost 0-3 (Snecko / Snecko Eye)
+    draw_per_turn_bonus: int = 0   # player: extra cards drawn each turn incl. opening hand (Snecko Eye)
+    minion: bool = False           # enemy: summoned minion (C++ MS::MINION)
+    minion_leader: bool = False    # enemy: its death ends combat (C++ MS::MINION_LEADER)
 
     def tick_start_of_turn(self) -> None:
         """Decrement duration-based statuses."""
@@ -161,6 +173,10 @@ def calc_damage(
         dmg = math.floor(dmg * 0.75)
     if target_powers.vulnerable > 0:
         dmg = math.floor(dmg * 1.5)
+    # Flight (Byrd): AtDamageReceiveFinal halves attack damage.
+    # Source: BattleContext.cpp calculateCardDamage (monster.hasStatus<MS::FLIGHT>).
+    if target_powers.flight > 0:
+        dmg = math.floor(dmg * 0.5)
     return max(0, dmg)
 
 

@@ -236,7 +236,9 @@ def _apply_spec(
     # 1. Player HP loss
     if spec.hp_loss:
         loss = spec.hp_loss + u.get("hp_loss", 0)
-        state.player_hp = max(0, state.player_hp - loss)
+        from .engine import lose_hp
+
+        lose_hp(state, loss)  # emits HP_LOSS (Runic Cube, Centennial Puzzle...)
 
     # 1b. Player heal (clamped to max HP)
     if spec.heal:
@@ -330,7 +332,7 @@ def _apply_spec(
 
     # 7. Draw (last so it doesn't interact with the current card's effects)
     if spec.draw:
-        state.piles.draw_cards(spec.draw + u.get("draw", 0), state.rng)
+        state.piles.draw_cards(spec.draw + u.get("draw", 0), state.rng, state=state)
 
 
 def _resolve_card_effects(
@@ -409,6 +411,19 @@ def play_card(state: "CombatState", hand_index: int, target_index: int) -> None:
 
     if state.player_powers.duplication > 0:
         state.player_powers.duplication -= 1
+        _resolve_card_effects(
+            state, spec, hand_index, target_index, upgraded,
+            x_energy=x_energy, upgrade_count=upgrade_count,
+        )
+
+    # Necronomicon: the first Attack costing 2+ each turn is played twice.
+    if (
+        spec.card_type == CardType.ATTACK
+        and "Necronomicon" in state.relics
+        and effective_cost >= 2
+        and not state.relic_state.get("necronomicon_used", 0)
+    ):
+        state.relic_state["necronomicon_used"] = 1
         _resolve_card_effects(
             state, spec, hand_index, target_index, upgraded,
             x_energy=x_energy, upgrade_count=upgrade_count,
@@ -502,7 +517,7 @@ def _power_through_custom(state: "CombatState", _hi: int, _ti: int, _upgraded: i
 def _dropkick_custom(state: "CombatState", _hi: int, ti: int, _upgraded: int) -> None:
     if state.enemies[ti].powers.vulnerable > 0:
         state.energy += 1
-        state.piles.draw_cards(1, state.rng)
+        state.piles.draw_cards(1, state.rng, state=state)
 
 
 def _feed_custom(state: "CombatState", _hi: int, ti: int, upgraded: int) -> None:
@@ -686,7 +701,7 @@ def _burning_pact_custom(state: "CombatState", _hi: int, _ti: int, upgraded: int
         )
     else:
         # Empty hand: draw immediately
-        state.piles.draw_cards(draw_n, state.rng)
+        state.piles.draw_cards(draw_n, state.rng, state=state)
 
 
 def _headbutt_custom(state: "CombatState", _hi: int, _ti: int, _upgraded: int) -> None:
@@ -975,14 +990,14 @@ def _deep_breath_custom(state: "CombatState", _hi: int, _ti: int, upgraded: int)
     if state.piles.discard:
         state.piles.shuffle_draw_from_discard(state.rng, state=state)
     draw_n = 1 + (1 if upgraded else 0)
-    state.piles.draw_cards(draw_n, state.rng)
+    state.piles.draw_cards(draw_n, state.rng, state=state)
 
 
 def _impatience_custom(state: "CombatState", _hi: int, _ti: int, upgraded: int) -> None:
     has_attack = any(c.spec.card_type == CardType.ATTACK for c in state.piles.hand)
     if not has_attack:
         draw_n = 2 + (1 if upgraded else 0)
-        state.piles.draw_cards(draw_n, state.rng)
+        state.piles.draw_cards(draw_n, state.rng, state=state)
 
 
 def _jack_of_all_trades_custom(state: "CombatState", _hi: int, _ti: int, upgraded: int) -> None:
@@ -1010,7 +1025,9 @@ def _madness_custom(state: "CombatState", _hi: int, _ti: int, _upgraded: int) ->
 def _hand_of_greed_custom(state: "CombatState", _hi: int, _ti: int, upgraded: int) -> None:
     enemy = state.enemies[_ti]
     if enemy.hp <= 0:
-        state.gold += 20 + (4 if upgraded else 0)
+        from .relic_state import gain_combat_gold
+
+        gain_combat_gold(state, 20 + (4 if upgraded else 0))  # Ectoplasm blocks
 
 
 def _violence_custom(state: "CombatState", _hi: int, _ti: int, upgraded: int) -> None:
@@ -1130,7 +1147,7 @@ def _secret_weapon_custom(state: "CombatState", _hi: int, _ti: int, _upgraded: i
 
 def _thinking_ahead_custom(state: "CombatState", _hi: int, _ti: int, upgraded: int) -> None:
     draw_n = 2 + (1 if upgraded else 0)
-    state.piles.draw_cards(draw_n, state.rng)
+    state.piles.draw_cards(draw_n, state.rng, state=state)
     hand_cards = list(state.piles.hand)
     if not hand_cards:
         return
@@ -1382,3 +1399,73 @@ register("Transmutation", cost=-1, card_type=S, target=NO, color=CL, rarity=RA, 
 # Violence: Put 2(3) random Attacks from your draw pile into your hand. Exhaust.
 register("Violence", cost=0, card_type=S, target=NO, color=CL, rarity=RA, exhausts=True,
          custom=_violence_custom)
+
+
+# ---------------------------------------------------------------------------
+# Event-only colorless cards (Act 2 events).  Rarity.SPECIAL: never rolled
+# from random pools (colorless_pool() excludes SPECIAL).
+# ---------------------------------------------------------------------------
+
+def is_ethereal(card: Card) -> bool:
+    """Ethereal check honouring upgrades that drop Ethereal.
+
+    An upgrade delta ``{"ethereal": -1}`` (Apparition+) removes the keyword.
+    """
+    spec = card.spec
+    if not spec.ethereal:
+        return False
+    return not (card.upgraded and spec.upgrade.get("ethereal", 0) < 0)
+
+
+def _apparition_custom(state: "CombatState", _hi: int, _ti: int, _upgraded: int) -> None:
+    state.player_powers.intangible += 1
+
+
+# Apparition (Council of Ghosts): Ethereal. Gain 1 Intangible. Exhaust.
+# Upgrade removes Ethereal.
+register("Apparition", cost=1, card_type=S, target=NO, color=CL, rarity=SP,
+         ethereal=True, exhausts=True, upgrade={"ethereal": -1},
+         custom=_apparition_custom)
+
+# Bite (Vampires): Deal 7(8) damage. Heal 2(3) HP.
+register("Bite", cost=1, card_type=A, target=SE, color=CL, rarity=SP,
+         attack=7, heal=2, upgrade={"attack": 1, "heal": 1})
+
+# J.A.X. (Augmenter): Lose 3 HP. Gain 2(3) Strength.
+register("JAX", cost=0, card_type=S, target=NO, color=CL, rarity=SP,
+         hp_loss=3, self_strength=2, upgrade={"self_strength": 1})
+
+# Ritual Dagger (The Nest): Deal 15 damage.  If Fatal, permanently increase
+# this card's damage by 3(5).  Exhaust.
+#
+# The permanent bonus is run-level state: it lives in ``relic_data`` under
+# RITUAL_DAGGER_BONUS_KEY, so it rides the existing Character <-> CombatState
+# relic_data copy / sync-back path and is cloned with the combat.  All Ritual
+# Daggers in a deck share one bonus (deck entries are plain strings).
+RITUAL_DAGGER_BONUS_KEY = "card_bonus:RitualDagger"
+_RITUAL_DAGGER_BASE = 15
+
+
+def _ritual_dagger_custom(state: "CombatState", _hi: int, ti: int, upgraded: int) -> None:
+    from .events import Event, emit as _emit
+
+    if not (0 <= ti < len(state.enemies)):
+        return
+    enemy = state.enemies[ti]
+    if enemy.name == "Empty" or enemy.hp <= 0:
+        return
+    dmg = _RITUAL_DAGGER_BASE + state.relic_data.get(RITUAL_DAGGER_BONUS_KEY, 0)
+    hp_before = enemy.hp
+    attack_enemy(state, enemy, dmg, enemy_index=ti)
+    if enemy.hp <= 0:
+        if not getattr(enemy.powers, "minion", False):
+            gain = 5 if upgraded else 3
+            state.relic_data[RITUAL_DAGGER_BONUS_KEY] = (
+                state.relic_data.get(RITUAL_DAGGER_BONUS_KEY, 0) + gain
+            )
+    elif enemy.hp < hp_before:
+        _emit(state, Event.ATTACK_DAMAGED, ti, hp_before=hp_before)
+
+
+register("RitualDagger", cost=1, card_type=A, target=SE, color=CL, rarity=SP,
+         exhausts=True, custom=_ritual_dagger_custom)

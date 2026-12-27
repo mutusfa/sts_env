@@ -47,6 +47,40 @@ class EventChoice:
     # If True, the orchestrator calls agent.pick_card_to_upgrade() after
     # resolving this choice.
     requires_card_upgrade: bool = False
+    # Number of cards transformed when ``requires_card_transform`` (Augmenter: 2).
+    transform_count: int = 1
+    # Affordability / availability gate (C++ getValidEventSelectBits).  When it
+    # returns False the choice is hidden from the agent.  None = always shown.
+    available: Callable[[Character], bool] | None = None
+    # Declarative event combat (encounter + bonus rewards).  Supersedes the
+    # legacy ``triggers_combat`` + ``EventSpec.encounter_id`` pair.
+    combat: EventCombat | None = None
+    # Follow-up page (registered EventSpec id, not in any act pool) presented
+    # after this choice resolves — Cursed Tome pages, Colosseum's second fight.
+    next_page: str | None = None
+    # "Choose 1 of N cards" offer (The Library): returns the offered card ids;
+    # the orchestrator asks ``agent.pick_card`` and adds the pick to the deck.
+    card_offer: Callable[[Character, RNG], list[str]] | None = None
+
+
+@dataclass(frozen=True)
+class EventCombat:
+    """A fight started by an event choice, plus its post-combat rewards."""
+
+    encounter_id: str
+    encounter_type: str = "event"
+    # Bonus gold: fixed amount or inclusive (lo, hi) range rolled from
+    # ``run_rng.derive("gold", floor, gold_rng_key)``.
+    gold: int | tuple[int, int] = 0
+    gold_rng_key: str = ""
+    relics: tuple[str, ...] = ()          # fixed relic ids
+    relic_tiers: tuple[str, ...] = ()     # "common" / "uncommon" / "rare"
+    # True: standard combat rewards (_apply_combat_rewards: card + potion +
+    # base gold).  False: a single event card reward only (C++ createCardReward
+    # (Room::EVENT) with no potion / base gold, e.g. Masked Bandits).
+    standard_rewards: bool = True
+    # False: no rewards of any kind (Colosseum's first fight).
+    rewards: bool = True
 
 
 @dataclass(frozen=True)
@@ -64,6 +98,8 @@ class EventSpec:
     possible_encounters: tuple[str, ...] = ()
     # For multi-phase events: tracks current phase.
     multi_phase: bool = False
+    # C++ canAddEvent: (character, map_row) -> may this event be rolled now?
+    can_appear: Callable[[Character, int], bool] | None = None
 
 
 # ---------------------------------------------------------------------------
@@ -98,12 +134,24 @@ def random_event(
     seen_events: list[str] | None = None,
     *,
     act: int = 1,
+    character: "Character | None" = None,
+    map_row: int | None = None,
 ) -> EventSpec:
-    """Pick a random event from *act*'s pool, excluding already-seen events."""
+    """Pick a random event from *act*'s pool, excluding already-seen events.
+
+    When *character* is given, events whose ``can_appear`` gate (C++
+    canAddEvent) rejects the current state are excluded too.
+    """
     rng = run_rng.derive("event_pick", floor)
     exclude = set(seen_events) if seen_events else set()
     act_keys = event_pool(act)
     keys = [k for k in act_keys if k not in exclude]
+    if character is not None:
+        row = map_row if map_row is not None else 0
+        keys = [
+            k for k in keys
+            if _EVENTS[k].can_appear is None or _EVENTS[k].can_appear(character, row)
+        ]
     if not keys:
         # All events seen — allow repeats (shouldn't happen in normal play)
         keys = act_keys
@@ -240,7 +288,10 @@ def transform_card(
 
     # Determine candidate pool based on card properties
     if spec.color == CardColor.COLORLESS:
-        candidates = colorless_pool(spec.rarity)
+        # Event-only SPECIAL colorless cards transform into any pool colorless.
+        candidates = colorless_pool(
+            None if spec.rarity == Rarity.SPECIAL else spec.rarity
+        )
     elif spec.color in (CardColor.CURSE,):
         candidates = curse_pool()
     else:
@@ -423,7 +474,7 @@ def _dead_adventurer_loot(character: "Character", rng: RNG) -> str:
         result_desc = f"Looted safely (phase {phase + 1}/3). "
 
         if reward == 0:
-            character.gold += 30
+            character.gain_gold(30)
             result_desc += "Found 30 gold."
         elif reward == 2:
             relic = roll_elite_relic(rng, owned=character.relics)
@@ -537,7 +588,7 @@ def _wing_statue_remove(character: "Character", rng: RNG) -> str:
 
 def _wing_statue_gold(character: "Character", rng: RNG) -> str:
     gold_amt = rng.randint(50, 80)
-    character.gold += gold_amt
+    character.gain_gold(gold_amt)
     return f"Gained {gold_amt} gold."
 
 
@@ -570,7 +621,7 @@ register_event(
 
 def _world_of_goop_damage(character: "Character", rng: RNG) -> str:
     _damage_player(character, 11)
-    character.gold += 75
+    character.gain_gold(75)
     return "Took 11 damage.  Gained 75 gold."
 
 
@@ -605,7 +656,7 @@ register_event(
 # C++: choice 0 = gain 175 gold + Doubt card; choice 1 = leave
 
 def _ssssserpent_gold(character: "Character", rng: RNG) -> str:
-    character.gold += 175
+    character.gain_gold(175)
     character.add_card("Doubt")
     return "Gained 175 gold.  Obtained Doubt."
 
@@ -685,7 +736,7 @@ def _mushrooms_fight(character: "Character", rng: RNG) -> str:
 
 
 def _mushrooms_gold(character: "Character", rng: RNG) -> str:
-    character.gold += 99
+    character.gain_gold(99)
     return "Gained 99 gold."
 
 
@@ -705,6 +756,12 @@ register_event(
                 ),
                 effect=_mushrooms_fight,
                 triggers_combat=True,
+                combat=EventCombat(
+                    encounter_id="three_fungi_beasts_event",
+                    gold=(20, 30),
+                    gold_rng_key="mushrooms",
+                    relics=("Odd Mushroom",),
+                ),
             ),
             EventChoice(
                 label="Take the gold (99 gold) and leave.",
@@ -1035,12 +1092,12 @@ register_event(
 # C++: choice 0 = gain 100 gold; choice 1 = gain 275 gold + Regret; choice 2 = leave
 
 def _golden_shrine_gold(character: "Character", rng: RNG) -> str:
-    character.gold += 100
+    character.gain_gold(100)
     return "Gained 100 gold."
 
 
 def _golden_shrine_greed(character: "Character", rng: RNG) -> str:
-    character.gold += 275
+    character.gain_gold(275)
     character.add_card("Regret")
     return "Gained 275 gold.  Obtained Regret."
 
@@ -1163,7 +1220,7 @@ def _wheel_of_change_spin(character: "Character", rng: RNG) -> str:
 
     if roll == 0:
         gold = character.act * 100
-        character.gold += gold
+        character.gain_gold(gold)
         return f"The wheel lands on gold!  Gained {gold} gold."
 
     elif roll == 1:
@@ -1214,3 +1271,10 @@ register_event(
     ),
     acts=SHRINE_ACTS,
 )
+
+
+# ---------------------------------------------------------------------------
+# Act 2 events register themselves on import (acts=(2,)).
+# ---------------------------------------------------------------------------
+
+from . import events_act2 as _events_act2  # noqa: E402,F401

@@ -28,6 +28,7 @@ from typing import Callable
 class RunEvent(Enum):
     CARD_ADDED = auto()         # payload: character, card_id
     CARD_REWARD_COUNT = auto()  # payload: {"count": N} — mutable, handlers modify
+    GOLD_GAINED = auto()        # payload: character, amount (Character.gain_gold)
 
 
 # ---------------------------------------------------------------------------

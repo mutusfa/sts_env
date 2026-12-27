@@ -33,6 +33,7 @@ class TreasureResult:
 
     relic_found: str
     gold_found: int = 0
+    curse_found: str | None = None  # Cursed Key
 
 
 # Chest size roll chances (cumulative): SMALL 50%, MEDIUM 83%, LARGE 100%
@@ -69,8 +70,15 @@ def _chest_relic_tier(roll: int, chest_idx: int) -> RelicTier:
         return RelicTier.RARE
 
 
-def _open_treasure_with_rng(character: Character, rng: RNG) -> TreasureResult:
-    """Open a treasure chest using the provided RNG (test / internal hook)."""
+def _open_treasure_with_rng(
+    character: Character, rng: RNG, curse_rng: RNG | None = None,
+) -> TreasureResult:
+    """Open a treasure chest using the provided RNG (test / internal hook).
+
+    Cursed Key adds a random curse (C++ ``getRandomCurse(cardRng)``), drawn
+    from *curse_rng* — or from *rng* after the relic roll when not given, so
+    the chest contents are unchanged by owning the key.
+    """
     size_roll = roll_d100(rng)
     if below_d100(size_roll, _SMALL_CHEST_CHANCE):
         chest_idx = 0
@@ -87,7 +95,7 @@ def _open_treasure_with_rng(character: Character, rng: RNG) -> TreasureResult:
         base_gold = _CHEST_GOLD_AMOUNTS[chest_idx]
         variance_mult = 0.9 + (0.2 * rng.random())
         gold = round(base_gold * variance_mult)
-        character.gold += gold
+        character.gain_gold(gold)
 
     tier = _chest_relic_tier(roll, chest_idx)
     pool = _RELIC_POOL_BY_TIER[tier]
@@ -102,9 +110,17 @@ def _open_treasure_with_rng(character: Character, rng: RNG) -> TreasureResult:
             if available:
                 break
     relic = rng.choice(available) if available else "Circlet"
-    character.add_relic(relic)
 
-    return TreasureResult(gold_found=gold, relic_found=relic)
+    curse = None
+    if "CursedKey" in character.relics:
+        from ..combat.card_pools import curse_pool
+
+        curse = (curse_rng or rng).choice(curse_pool())
+        character.add_card(curse)
+
+    character.add_relic(relic, rng=rng)
+
+    return TreasureResult(gold_found=gold, relic_found=relic, curse_found=curse)
 
 
 def open_treasure(
@@ -115,5 +131,9 @@ def open_treasure(
     Uses one roll for chest size, then a second roll for both gold determination
     and relic rarity — mirroring C++ setupTreasureRoom's single ``roll`` value.
     """
-    return _open_treasure_with_rng(character, run_rng.derive("treasure", floor))
+    return _open_treasure_with_rng(
+        character,
+        run_rng.derive("treasure", floor),
+        curse_rng=run_rng.derive("treasure_curse", floor),
+    )
 

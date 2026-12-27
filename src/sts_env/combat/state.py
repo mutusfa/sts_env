@@ -33,6 +33,8 @@ class EnemyState:
     is_escaping: bool = False    # Looter/Mugger: fled combat; counts as dead for win condition
     skill_played_str: int = 0    # Gremlin Nob: gain this much strength when player plays a Skill
     gold_stolen: int = 0         # Looter/Mugger: gold stolen via Mug; refunded on kill
+    forced_move: str = ""        # Byrd/Shelled Parasite: C++ setMove() mid-turn (e.g. "Stunned"); consumed by picker
+    stasis_card: Card | None = None  # Bronze Orb: card held by Stasis; returned to hand on death
 
     @property
     def alive(self) -> bool:

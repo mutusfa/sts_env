@@ -74,6 +74,16 @@ _register(
     on_combat_end=_burning_blood_on_combat_end,
 )
 
+# BlackBlood: boss upgrade of Burning Blood. Heal 12 HP after winning combat.
+def _black_blood_on_combat_end(run_state: CombatEndTarget) -> None:
+    run_state.heal(12)
+
+
+_register(
+    RelicSpec("BlackBlood"),
+    on_combat_end=_black_blood_on_combat_end,
+)
+
 # MeatOnTheBone: if HP ≤ 50% max at end of combat, heal 12.
 def _meat_on_the_bone_on_combat_end(run_state: CombatEndTarget) -> None:
     if run_state.player_hp * 2 <= run_state.player_max_hp:
@@ -103,16 +113,19 @@ _register(RelicSpec("Orichalcum"))
 
 _register(RelicSpec("CeramicFish"))
 
-# TinyHouse: gain 50 gold, +3 max HP, gain 5 cards (simplified: just gold + HP)
+# Boss relics.  Energy (+1/turn) lives in combat.relic_state.ENERGY_RELICS;
+# pickup effects in relic_hooks.apply_relic_on_obtain and
+# orchestrator._on_boss_relic_obtained.
+# TinyHouse: upgrade 1 random card, +5 max HP, 50 gold, 1 potion, 1 card reward
 _register(RelicSpec("TinyHouse"))
 
-# BustedCrown: +1 energy per turn, but card rewards offer 1 card instead of 3 (combat-internal + run-layer)
+# BustedCrown: +1 energy; card rewards offer 2 fewer cards (run listeners_relics)
 _register(RelicSpec("BustedCrown"))
 
-# CoffeeDripper: can't rest at rest sites (affects rest site logic)
+# CoffeeDripper: +1 energy; can't Rest at rest sites
 _register(RelicSpec("CoffeeDripper"))
 
-# FusionHammer: can't upgrade cards at rest sites (affects rest site logic)
+# FusionHammer: +1 energy; can't Smith (upgrade) at rest sites
 _register(RelicSpec("FusionHammer"))
 
 # RingOfSerpents: draw 1 additional card each turn (combat-internal)
@@ -135,6 +148,18 @@ _register(RelicSpec("PreservedInsect"))
 
 # ToyOrnithopter: heal 5 HP when a potion is used (combat-internal)
 _register(RelicSpec("ToyOrnithopter"))
+
+# ---------------------------------------------------------------------------
+# Act 2 event relics (combat effects: combat/listeners_relics_events.py;
+# Necronomicon replay: cards.play_card; BloodyIdol: run/listeners_relics.py)
+# ---------------------------------------------------------------------------
+
+_register(RelicSpec("RedMask"))            # Masked Bandits: 1 Weak to all enemies at combat start
+_register(RelicSpec("MutagenicStrength"))  # Augmenter: +3 Strength, lost at end of turn 1
+_register(RelicSpec("Necronomicon"))       # Cursed Tome: first 2+ cost Attack each turn played twice
+_register(RelicSpec("Enchiridion"))        # Cursed Tome: random 0-cost Power in hand at combat start
+_register(RelicSpec("NilrysCodex"))        # Cursed Tome: end-of-turn card choice (no effect yet)
+_register(RelicSpec("BloodyIdol"))         # Forgotten Altar: heal 5 whenever you gain gold
 
 
 # ---------------------------------------------------------------------------

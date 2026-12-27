@@ -420,6 +420,9 @@ def buy_potion(inventory: ShopInventory, index: int, character: "Character") -> 
     if len(character.potions) >= character.max_potion_slots:
         return None
 
+    if "Sozu" in character.relics:
+        return None  # Sozu: potions can't be obtained, so the purchase is refused
+
     from .relic_hooks import spend_gold_at_shop
 
     spend_gold_at_shop(character, price)

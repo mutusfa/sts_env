@@ -114,7 +114,10 @@ def _refund_stolen_gold(state: CombatState, owner: Owner, payload: dict) -> None
         return
     enemy = state.enemies[owner]
     if enemy.gold_stolen > 0:
-        state.gold += enemy.gold_stolen
+        from .relic_state import gain_combat_gold
+
+        # C++ returns stolen gold as a reward (obtainGold) — Ectoplasm blocks it.
+        gain_combat_gold(state, enemy.gold_stolen)
         enemy.gold_stolen = 0
 
 

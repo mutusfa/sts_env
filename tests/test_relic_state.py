@@ -133,13 +133,13 @@ class TestJuzuBracelet:
 
 class TestCoffeeDripperEnergy:
     def test_plus_one_energy_per_turn(self):
-        ps = PlayerState(deck=["Strike"], relics=["CoffeeDripper"])
+        from sts_env.combat.state import Action
+
+        ps = PlayerState(deck=["Strike"] * 10, relics=["CoffeeDripper"])
         c = Combat(ps, ["JawWorm"], 42)
-        # Turn 0 start: COMBAT_START_PRE_DRAW already fired; TURN_START on first player turn
-        state = c._state
-        energy_at_combat_start = state.energy
-        emit(state, Event.TURN_START, "player")
-        assert state.energy == energy_at_combat_start + 1
+        assert c.observe().energy == 4  # turn 1 already has the bonus
+        obs, _, _ = c.step(Action.end_turn())
+        assert obs.energy == 4
 
 
 class TestFrozenEgg:

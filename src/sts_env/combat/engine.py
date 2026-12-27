@@ -18,6 +18,8 @@ from __future__ import annotations
 import copy
 import random as _random
 from collections import Counter, defaultdict
+from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import fields as _dc_fields
 from enum import Enum, auto
 
@@ -50,10 +52,33 @@ from .state import (
 from .deck import Piles
 from .card import Card
 from .pending import ChoiceFrame, ThunkFrame
+from .relic_state import (
+    BASE_ENERGY_PER_TURN,
+    card_play_limit_reached,
+    energy_per_turn,
+    energy_per_turn_for,
+)
 
 _PLAYER_START_HP = 80
-_ENERGY_PER_TURN = 3
+# Base energy only — the per-turn value is computed from relics by
+# relic_state.energy_per_turn (Busted Crown, Sozu, Slaver's Collar, ...).
+_ENERGY_PER_TURN = BASE_ENERGY_PER_TURN
 _CARDS_PER_DRAW = 5
+
+# Set by run.builder while constructing a boss combat so that relic effects
+# evaluated during construction (Slaver's Collar energy, Pantograph) see
+# is_boss=True even though encounter factories take no is_boss argument.
+_BOSS_CONSTRUCTION: ContextVar[bool] = ContextVar("_BOSS_CONSTRUCTION", default=False)
+
+
+@contextmanager
+def boss_combat_construction():
+    """Context in which every constructed :class:`Combat` is a boss fight."""
+    token = _BOSS_CONSTRUCTION.set(True)
+    try:
+        yield
+    finally:
+        _BOSS_CONSTRUCTION.reset(token)
 
 
 # ---------------------------------------------------------------------------
@@ -85,6 +110,8 @@ def damage_player(state: CombatState, raw_dmg: int) -> None:
     support Fairy-in-a-Bottle resurrection.
     """
     hp_before = state.player_hp
+    if state.player_powers.intangible > 0 and raw_dmg > 1:
+        raw_dmg = 1  # Intangible: damage reduced to 1 (before block)
     nb, nhp = apply_damage(raw_dmg, state.player_block, state.player_hp)
     state.player_block = nb
     state.player_hp = nhp
@@ -96,10 +123,14 @@ def lose_hp(state: CombatState, amount: int) -> None:
     """Reduce player HP directly, bypassing block (Decay, Regret, Pain, Blue Candle)."""
     if amount <= 0:
         return
+    if state.player_powers.intangible > 0:
+        amount = 1  # Intangible: HP loss reduced to 1
     hp_before = state.player_hp
     state.player_hp = max(0, state.player_hp - amount)
     if state.player_hp < hp_before:
-        emit(state, Event.HP_LOSS, "player", hp_before=hp_before)
+        # hp_loss_type: HP_LOSS damage type (not attack damage) — Plated Armor
+        # ignores it; Runic Cube / Centennial Puzzle / Red Skull still trigger.
+        emit(state, Event.HP_LOSS, "player", hp_before=hp_before, hp_loss_type=True)
 
 
 def _prepare_draw_pile(cards: list[Card], rng: RNG) -> list[Card]:
@@ -140,6 +171,39 @@ _SPLIT_INTO: dict[str, str | tuple[str, str]] = {
     "SpikeSlimeL": "SpikeSlimeM",
     "SlimeBoss":   ("AcidSlimeM", "SpikeSlimeM"),
 }
+
+# ---------------------------------------------------------------------------
+# Enemy move hooks (summons and other effects Intent fields cannot express)
+# ---------------------------------------------------------------------------
+# Keyed by (enemy_name, move_name) where move_name is ``enemy.move_history[-1]``
+# at resolution time.  A hook is ``fn(combat, enemy, intent, enemy_index) ->
+# bool``; returning True means the move is fully handled, False lets the generic
+# Intent resolution run afterwards (damage/block/strength/debuffs).  Hooks are
+# module-level functions looked up by name at resolution time — nothing
+# callable is stored on CombatState, so clone()/deepcopy stay safe.
+ENEMY_MOVE_HOOKS: dict[tuple[str, str], object] = {}
+
+
+def register_move_hook(enemy_name: str, move_name: str, fn) -> None:
+    ENEMY_MOVE_HOOKS[(enemy_name, move_name)] = fn
+
+
+_MAX_HAND_SIZE = 10
+
+
+def return_stasis_card(state: CombatState, enemy: EnemyState) -> None:
+    """Return a Bronze Orb's Stasis card to hand (discard if hand is full).
+
+    Source: MonsterSpecific.cpp Monster::returnStasisCard (moveToHandHelper).
+    """
+    card = enemy.stasis_card
+    if card is None:
+        return
+    enemy.stasis_card = None
+    if len(state.piles.hand) < _MAX_HAND_SIZE:
+        state.piles.hand.append(card)
+    else:
+        state.piles.discard.append(card)
 
 # Ironclad starter deck: 5×Strike, 4×Defend, 1×Bash
 IRONCLAD_STARTER: list[str] = (
@@ -193,6 +257,8 @@ def _clone_enemy(e: EnemyState) -> EnemyState:
     new.is_escaping = e.is_escaping
     new.skill_played_str = e.skill_played_str
     new.gold_stolen = e.gold_stolen
+    new.forced_move = e.forced_move
+    new.stasis_card = _clone_card(e.stasis_card) if e.stasis_card is not None else None
     return new
 
 
@@ -239,6 +305,7 @@ class Combat:
             relic_data.setdefault(rid, default_relic_data(rid))
 
         rng = RNG(seed)
+        is_boss = is_boss or _BOSS_CONSTRUCTION.get()
 
         # Build draw pile: innate cards at front (drawn first)
         piles = Piles(draw=_prepare_draw_pile(list(deck), rng))
@@ -257,7 +324,9 @@ class Combat:
             player_max_hp=player_max_hp,
             player_block=0,
             player_powers=Powers(),
-            energy=_ENERGY_PER_TURN,
+            energy=energy_per_turn_for(
+                starting_relics, is_elite=is_elite, is_boss=is_boss
+            ),
             piles=piles,
             enemies=enemy_list,
             rng=rng,
@@ -365,10 +434,13 @@ class Combat:
         draw_n = _CARDS_PER_DRAW
         if innate_count > _CARDS_PER_DRAW:
             draw_n += innate_count - _CARDS_PER_DRAW
+        # Snecko Eye: +2 cards per draw including the opening hand
+        draw_n += self._state.player_powers.draw_per_turn_bonus
         self._state.piles.draw_cards(draw_n, rng, state=self._state)
 
         # Fire COMBAT_START event (post-draw relics like Bag of Marbles)
         emit(self._state, Event.COMBAT_START, "player")
+        self._apply_forced_moves()
 
     # ------------------------------------------------------------------
     # Public interface
@@ -406,7 +478,28 @@ class Combat:
 
         self._damage_taken = self._player_start_hp - state.player_hp
         self._max_hp_gained = state.player_max_hp - self._player_max_hp
+        self._reap_dead()
+        self._apply_forced_moves()
         return float(state.player_hp - hp_before)
+
+    def _apply_forced_moves(self) -> None:
+        """Re-pick intents of enemies whose move was forced mid-turn.
+
+        Models C++ ``setMove`` called from on-hit triggers (Byrd grounded,
+        Shelled Parasite plated armor broken — Monster.cpp attackedUnblockedHelper):
+        the listener sets ``enemy.forced_move`` and the enemy's picker consumes
+        it (appending to move_history, no RNG), so the new intent is visible
+        immediately.
+        """
+        state = self._state
+        for i, enemy in enumerate(state.enemies):
+            if enemy.forced_move:
+                if not enemy.alive or enemy.is_escaping:
+                    enemy.forced_move = ""
+                    continue
+                self._intents[i] = pick_intent_with_state(
+                    enemy, state.rng, state.turn, state=state, enemy_index=i
+                )
 
     def step(self, action: Action) -> tuple[Observation, float, dict]:
         """Apply one player action. Returns (observation, reward, info).
@@ -464,8 +557,10 @@ class Combat:
         )
         has_blue_candle = "BlueCandle" in state.relics
         actions: list[Action] = []
+        # Velvet Choker: no card plays after 6 this turn (C++ isCardPlayAllowed)
+        card_plays_blocked = normality_blocked or card_play_limit_reached(state)
 
-        if not normality_blocked:
+        if not card_plays_blocked:
             for hi, card in enumerate(state.piles.hand):
                 spec = card.spec
                 playable = spec.playable or (
@@ -591,14 +686,25 @@ class Combat:
             not e.alive or e.is_escaping
             for e in state.enemies if e.name != "Empty"
         )
-        return state.player_hp <= 0 or all_enemies_done
+        # Minion leader (Gremlin Leader / Automaton / Collector) dead → victory
+        # even with minions alive.  Source: Monster.cpp Monster::die.
+        leader_dead = any(
+            e.powers.minion_leader and not e.alive for e in state.enemies
+        )
+        return state.player_hp <= 0 or all_enemies_done or leader_dead
 
     def _observe(self) -> Observation:
         state = self._state
 
         enemy_obs = []
+        # Runic Dome hides enemy intents from the player.  Only the
+        # Observation is masked: planners that clone Combat (or read
+        # Combat._intents / CombatState directly) still see the real intents.
+        intents_hidden = "RunicDome" in state.relics
         for i, enemy in enumerate(state.enemies):
             intent = self._intents[i] if i < len(self._intents) else None
+            if intents_hidden:
+                intent = None
             enemy_obs.append(
                 EnemyObs(
                     name=enemy.name,
@@ -618,8 +724,20 @@ class Combat:
                         "artifact": enemy.powers.artifact,
                         "mode_shift": enemy.powers.mode_shift,
                         "sharp_hide": enemy.powers.sharp_hide,
+                        "flight": enemy.powers.flight,
+                        "plated_armor": enemy.powers.plated_armor,
+                        "malleable": enemy.powers.malleable,
+                        "barricade": enemy.powers.barricade,
+                        "painful_stabs": enemy.powers.painful_stabs,
+                        "stab_count": enemy.misc if enemy.name == "BookOfStabbing" else 0,
+                        "minion": enemy.powers.minion,
+                        "minion_leader": enemy.powers.minion_leader,
+                        "stasis_card": enemy.stasis_card.card_id if enemy.stasis_card is not None else None,
                     },
-                    intent_type=intent.intent_type.name if intent else "NONE",
+                    intent_type=(
+                        intent.intent_type.name if intent
+                        else ("HIDDEN" if intents_hidden else "NONE")
+                    ),
                     intent_damage=intent.damage if intent else 0,
                     intent_damage_effective=(
                         calc_damage(intent.damage, enemy.powers, state.player_powers)
@@ -656,6 +774,9 @@ class Combat:
                 "strength_loss_eot": state.player_powers.strength_loss_eot,
                 "dexterity_loss_eot": state.player_powers.dexterity_loss_eot,
                 "corruption": state.player_powers.corruption,
+                "intangible": state.player_powers.intangible,
+                "hex": state.player_powers.hex,
+                "confused": state.player_powers.confused,
             },
             energy=state.energy,
             hand=hand_obs,
@@ -693,7 +814,9 @@ class Combat:
             card.clear_cost_override()
 
         # Ethereal: collect before TURN_END so Regret counts ethereal cards
-        ethereal_in_hand = [card for card in state.piles.hand if card.spec.ethereal]
+        from .cards import is_ethereal
+
+        ethereal_in_hand = [card for card in state.piles.hand if is_ethereal(card)]
 
         # Tick existing statuses before TURN_END curse listeners apply new ones
         _tick_player_start(state)
@@ -706,13 +829,37 @@ class Combat:
             state.piles.move_to_exhaust(card)
             emit(state, Event.CARD_EXHAUSTED, "player", card=card)
 
-        # Discard hand
-        state.piles.discard_hand(state.rng)
+        # Discard hand — Runic Pyramid keeps it (C++ endTurn skips
+        # DiscardAtEndOfTurnHelper); ethereal cards were exhausted above.
+        if "RunicPyramid" not in state.relics:
+            state.piles.discard_hand(state.rng)
 
         # Each living enemy resolves its stored intent, then picks next intent
         new_intents: list[Intent] = []
+        # Slots filled by _summon_enemy during this enemy phase: they got their
+        # first intent at spawn and must not act until next round (C++
+        # spawnBronzeOrbs / SummonGremlins / SpawnTorchHeads).
+        self._spawned_this_round = set()
+        # Monster start-of-turn block removal happens for every monster before
+        # any of them acts (MonsterGroup::applyPreTurnLogic →
+        # Monster::applyStartOfTurnPowers), so block given to an ally earlier in
+        # the phase (Centurion Defend, Shield Gremlin) survives.  Barricade
+        # (Spheric Guardian) keeps block.
+        for enemy in state.enemies:
+            if (
+                enemy.name != "Empty" and enemy.alive and not enemy.is_escaping
+                and not enemy.powers.barricade
+            ):
+                enemy.block = 0
         for i, enemy in enumerate(state.enemies):
+            if i in self._spawned_this_round:
+                new_intents.append(self._intents[i])
+                continue
             if enemy.name == "Empty" or not enemy.alive or enemy.is_escaping:
+                new_intents.append(self._intents[i])
+                continue
+            if any(e.powers.minion_leader and not e.alive for e in state.enemies):
+                # Minion leader died mid enemy phase (e.g. Thorns): combat over.
                 new_intents.append(self._intents[i])
                 continue
 
@@ -721,8 +868,7 @@ class Combat:
                 enemy.pending_split = False
                 self._intents[i] = Intent(IntentType.SPLIT)
 
-            # Wipe enemy block at start of enemy turn
-            enemy.block = 0
+            # (Enemy block was wiped for all enemies before this loop.)
 
             # Emit enemy TURN_START (vulnerable/weak/frail tick, etc.)
             emit(state, Event.TURN_START, i)
@@ -766,6 +912,12 @@ class Combat:
                 )
                 self._intents[i] = next_intent
 
+            # A move forced by an earlier enemy's turn (e.g. Thorns grounding a Byrd)
+            if enemy.forced_move:
+                self._intents[i] = pick_intent_with_state(
+                    enemy, state.rng, state.turn, state=state, enemy_index=i
+                )
+
             # Resolve the intent chosen at start of last player turn
             intent = self._intents[i]
             self._resolve_enemy_intent(enemy, intent, i)
@@ -802,13 +954,26 @@ class Combat:
             )
             new_intents.append(next_intent)
 
+        # Summoned slots: install the intent picked at spawn time (covers slots
+        # before the summoner, whose stale entries were already appended).
+        for slot in self._spawned_this_round:
+            while len(new_intents) <= slot:
+                new_intents.append(Intent(IntentType.BUFF))
+            new_intents[slot] = self._intents[slot]
+        self._spawned_this_round = set()
+        self._reap_dead()
+
         # Advance the round counter once, after all enemies have acted.
         state.turn += 1
         self._intents = new_intents
 
+        # Intangible wears off at end of round (IntangiblePlayerPower.atEndOfRound).
+        if state.player_powers.intangible > 0:
+            state.player_powers.intangible -= 1
+
         # Start next player turn
         state.player_block = 0
-        state.energy = _ENERGY_PER_TURN
+        state.energy = energy_per_turn(state)
         # Apply accumulated energy loss at start of player's next turn (if any)
         if state.energy_loss_next_turn > 0:
             state.energy -= state.energy_loss_next_turn
@@ -818,7 +983,78 @@ class Combat:
         # Emit player TURN_START (Demon Form, Brutality, Berserk, vulnerable/weak/frail tick)
         emit(state, Event.TURN_START, "player")
 
-        state.piles.draw_cards(_CARDS_PER_DRAW, state.rng, state=state)
+        state.piles.draw_cards(
+            _CARDS_PER_DRAW + state.player_powers.draw_per_turn_bonus, state.rng, state=state
+        )
+
+    def _summon_enemy(self, name: str, slot: int, *, minion: bool = True) -> EnemyState:
+        """Spawn a fresh enemy into *slot* (an Empty or dead slot).
+
+        Mirrors Combat.__init__ per-enemy setup: rolls HP, runs the pre-battle
+        hook, wires name-based and condition-based subscriptions, and picks the
+        first intent (turn=0).  Stale subscriptions owned by the slot index
+        (left by a dead previous occupant) are dropped first.  The slot is
+        recorded in ``_spawned_this_round`` so it does not act during the
+        enemy phase it was spawned in.
+
+        Source: Actions.cpp SummonGremlins / SpawnTorchHeads,
+        MonsterSpecific.cpp Monster::spawnBronzeOrbs.  Unlike sts_lightspeed's
+        ``construct`` (which skips preBattleAction), the pre-battle hook runs,
+        as the real game's SpawnMonsterAction calls usePreBattleAction (e.g.
+        summoned Mad Gremlins get Angry).
+        """
+        state = self._state
+        old = state.enemies[slot]
+        if old.name != "Empty" and old.alive and not old.is_escaping:
+            raise ValueError(f"slot {slot} is occupied by live {old.name}")
+
+        # Drop subscriptions keyed by this slot index (previous occupant).
+        for owners in state.subscribers.values():
+            if slot in owners:
+                owners[slot] = []
+
+        hp = roll_hp(name, state.rng)
+        enemy = EnemyState(name=name, hp=hp, max_hp=hp)
+        enemy.powers.minion = minion
+        state.enemies[slot] = enemy
+        run_pre_battle(enemy, state)
+        for event, handler_name in ENEMY_SUBSCRIPTIONS.get(name, []):
+            owner = "player" if event == Event.CARD_PLAYED else slot
+            subscribe(state, event, handler_name, owner)
+        for _attr, event, handler_name, owner_override in ENEMY_CONDITION_SUBSCRIPTIONS:
+            owner = owner_override if owner_override is not None else slot
+            subscribe(state, event, handler_name, owner)
+
+        intent = pick_intent_with_state(enemy, state.rng, turn=0, state=state, enemy_index=slot)
+        while len(self._intents) <= slot:
+            self._intents.append(Intent(IntentType.BUFF))
+        self._intents[slot] = intent
+        spawned = getattr(self, "_spawned_this_round", None)
+        if spawned is None:
+            spawned = self._spawned_this_round = set()
+        spawned.add(slot)
+        return enemy
+
+    def _reap_dead(self) -> None:
+        """Post-death bookkeeping that must not depend on the damage path.
+
+        - Dead enemies holding a Stasis card return it to hand
+          (Monster.cpp Monster::die → returnStasisCard).
+        - A dead minion leader ends combat; its living minions flee
+          (is_escaping) so the observation is consistent with victory.
+        """
+        state = self._state
+        leader_dead = False
+        for enemy in state.enemies:
+            if not enemy.alive:
+                if enemy.stasis_card is not None:
+                    return_stasis_card(state, enemy)
+                if enemy.powers.minion_leader and enemy.name != "Empty":
+                    leader_dead = True
+        if leader_dead:
+            for enemy in state.enemies:
+                if enemy.alive and enemy.powers.minion:
+                    enemy.is_escaping = True
 
     def _resolve_split(self, enemy: EnemyState, idx: int) -> None:
         """Replace enemy at idx and idx+1 with two fresh medium slimes."""
@@ -834,12 +1070,15 @@ class Combat:
             # Homogeneous split (e.g. AcidSlimeL → 2× AcidSlimeM)
             names = (split_target, split_target)
 
+        from .relic_state import apply_spawn_relics
+
         for slot, name in zip((idx, idx + 1), names):
             state.enemies[slot] = EnemyState(
                 name=name,
                 hp=split_hp,
                 max_hp=split_hp,
             )
+            apply_spawn_relics(state, state.enemies[slot])
 
     def _resolve_enemy_intent(
         self, enemy: EnemyState, intent: Intent, enemy_index: int
@@ -853,6 +1092,11 @@ class Combat:
         if intent.intent_type == IntentType.ESCAPE:
             enemy.is_escaping = True
             return
+
+        if enemy.move_history:
+            hook = ENEMY_MOVE_HOOKS.get((enemy.name, enemy.move_history[-1]))
+            if hook is not None and hook(self, enemy, intent, enemy_index):
+                return
 
         # Lagavulin Siphon Soul: -1 str, -1 dex to player (can push negative)
         if enemy.name == "Lagavulin" and intent.intent_type == IntentType.DEBUFF:
@@ -869,7 +1113,17 @@ class Combat:
                 raw = calc_damage(intent.damage, enemy.powers, state.player_powers)
                 hp_before_hit = state.player_hp
                 damage_player(state, raw)
+                unblocked = hp_before_hit - state.player_hp
                 emit(state, Event.ATTACK_DAMAGED, "player", damage=raw)
+                if unblocked > 0:
+                    # Painful Stabs (Book of Stabbing): Wound to discard per
+                    # unblocked hit (Player.cpp Player::attacked).
+                    if enemy.powers.painful_stabs:
+                        state.piles.spawn_to_discard(Card("Wound"), state)
+                    # Suck (Shelled Parasite): heal by unblocked damage
+                    # (Actions.cpp VampireAttack).
+                    if intent.vampire and enemy.alive:
+                        enemy.hp = min(enemy.max_hp, enemy.hp + min(raw, unblocked))
                 if (
                     state.player_powers.thorns > 0
                     and hp_before_hit > state.player_hp

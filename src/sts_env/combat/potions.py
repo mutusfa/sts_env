@@ -97,8 +97,15 @@ def _make_potion_choice(
 
     def on_choose(s: "CombatState", card: Card) -> None:
         from .events import emit, Event
-        s.piles.hand.append(card)
-        emit(s, Event.CARD_CREATED, "player", card=card)
+        # Sacred Bark: Discovery potions add 2 copies (C++ DiscoveryAction(type, 2)).
+        for i in range(_potion_scale(s, 1)):
+            copy = card if i == 0 else Card(
+                card.card_id,
+                cost_override=card.cost_override,
+                cost_override_duration=card.cost_override_duration,
+            )
+            s.piles.hand.append(copy)
+            emit(s, Event.CARD_CREATED, "player", card=copy)
 
     state.pending_stack.append(
         ChoiceFrame(choices=cards, kind="potion", on_choose=on_choose)
@@ -445,6 +452,8 @@ def _snecko_oil(state: "CombatState", _ti: int) -> None:
 @potion("EntropicBrew", TargetType.NONE)
 def _entropic_brew(state: "CombatState", _ti: int) -> None:
     from .potion_pools import roll_random_potion
+    if "Sozu" in state.relics:
+        return  # C++ obtainPotion refuses every potion with Sozu
     slots = state.max_potion_slots - len(state.potions)
     for _ in range(slots):
         if len(state.potions) >= state.max_potion_slots:

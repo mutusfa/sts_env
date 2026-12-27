@@ -45,11 +45,15 @@ def typed_pool(color: CardColor, card_type: CardType, rarity: Rarity) -> list[st
 def colorless_pool(rarity: Rarity | None = None) -> list[str]:
     """Return colorless card IDs, optionally filtered by rarity.
 
-    Excludes status cards (which are also tagged COLORLESS).
+    Excludes status cards (which are also tagged COLORLESS).  Without a
+    *rarity* filter, event-only SPECIAL cards (Apparition, Bite, J.A.X.,
+    Ritual Dagger) are excluded too — they never appear in random pools.
     """
     specs = all_specs().values()
     if rarity is not None:
         specs = [s for s in specs if s.rarity == rarity]
+    else:
+        specs = [s for s in specs if s.rarity != Rarity.SPECIAL]
     return [
         spec.card_id
         for spec in specs

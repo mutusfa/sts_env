@@ -20,6 +20,23 @@ from dataclasses import dataclass, field
 from .card import Card
 from .rng import RNG
 
+MAX_HAND_SIZE = 10  # StS hand limit (matters with Runic Pyramid)
+
+
+def confuse_card(card: Card, rng: RNG) -> None:
+    """Confused (Snecko / Snecko Eye): a drawn card's cost becomes random 0-3.
+
+    Source: CardManager.cpp CardManager::draw — only cards with cost >= 0
+    (not X-cost, not unplayable statuses/curses) are re-costed, permanently for
+    the combat (``cost`` and ``costForTurn``); re-rolled on every draw.
+    Corruption-stamped Skills keep their 0 cost.
+    """
+    spec = card.spec
+    if spec.x_cost or not spec.playable or card.corrupted:
+        return
+    card.cost_override = rng.randint(0, 3)
+    card.cost_override_duration = "combat"
+
 
 @dataclass(slots=True)
 class Piles:
@@ -63,12 +80,16 @@ class Piles:
         """Draw up to *n* cards into hand; triggers reshuffle if needed."""
         drawn: list[Card] = []
         for _ in range(n):
+            if len(self.hand) >= MAX_HAND_SIZE:
+                break  # StS hand limit: further draws are skipped
             if not self.draw:
                 if not self.discard:
                     break
                 self.shuffle_draw_from_discard(rng, state=state)
             if self.draw:
                 card = self.draw.pop(0)
+                if state is not None and state.player_powers.confused:
+                    confuse_card(card, rng)
                 self.hand.append(card)
                 drawn.append(card)
         return drawn

@@ -61,10 +61,17 @@ def build_combat(
     if factory is None:
         raise ValueError(f"Unknown encounter: {encounter_type}/{encounter_id}")
 
-    combat = factory(seed, ps, is_elite=is_elite)
-    if encounter_type == "boss" and combat._state is not None:
-        combat._state.is_boss = True
-    return combat
+    if encounter_type == "boss":
+        # Construct inside the boss context so construction-time relic effects
+        # (Slaver's Collar energy, Pantograph) already see is_boss=True.
+        from ..combat.engine import boss_combat_construction
+
+        with boss_combat_construction():
+            combat = factory(seed, ps, is_elite=is_elite)
+        if combat._state is not None:
+            combat._state.is_boss = True
+        return combat
+    return factory(seed, ps, is_elite=is_elite)
 
 
 def sync_combat_counters(character: Character, combat: Combat) -> None:

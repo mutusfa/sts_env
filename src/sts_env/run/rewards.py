@@ -332,7 +332,11 @@ def roll_boss_relic_choices(
     empty list if the entire pool is already owned.
     """
     owned_set = set(owned) if owned else set()
-    available = [r for r in BOSS_RELICS if r not in owned_set]
+    # C++ relicCanSpawn: Black Blood only replaces an owned Burning Blood.
+    available = [
+        r for r in BOSS_RELICS
+        if r not in owned_set and (r != "BlackBlood" or "BurningBlood" in owned_set)
+    ]
     choices: list[str] = []
     while available and len(choices) < count:
         pick = rng.choice(available)

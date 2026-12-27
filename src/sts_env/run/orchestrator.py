@@ -19,7 +19,7 @@ from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Iterator, Protocol, runtime_checkable
 
-from .character import Character
+from .character import Character, act_floor_offset
 from .changelog import RoomRecord
 from .map import generate_map, get_encounter_for_room, RoomType
 from .rooms import RestChoice, RestResult, rest_heal, rest_upgrade, _best_upgrade_target
@@ -174,6 +174,13 @@ class RunAgentProtocol(Protocol):
         ``reset_budget`` controls whether the agent resets its time budget;
         pass ``False`` for follow-on picks that share a single event budget.
         Keyword arguments may also include ``sts_map`` and ``current_position``.
+
+        ``event.choices`` holds only the currently available choices (e.g.
+        unaffordable gold options are hidden); the returned index refers to
+        that list.  Multi-step events (Cursed Tome, Colosseum) call this again
+        with follow-up page EventSpecs and ``reset_budget=False``.  "Choose 1
+        of N cards" events (The Library) and event-combat card rewards use
+        :meth:`pick_card`.
         """
         ...
 
@@ -392,16 +399,6 @@ def _agent_remaining_path(
 # ---------------------------------------------------------------------------
 
 
-def act_floor_offset(act: int) -> int:
-    """Absolute-floor offset of *act*'s map row 0 (floor keys are 0-indexed).
-
-    Act 1 rows 0..15 are floors 1..16.  Each later act starts after the
-    previous boss row plus the boss-relic room (C++ ``enterBossTreasureRoom``
-    increments ``floorNum``), so Act 2 row 0 is floor 18.
-    """
-    return 17 * (act - 1)
-
-
 def _transition_to_act(character: Character, act: int) -> None:
     """Enter *act*: heal to full (C++ transitionToAct, ascension < 5)."""
     character.act = act
@@ -556,355 +553,21 @@ def _run_act(
                 result.max_hp = character.player_max_hp
 
             elif room_type == RoomType.EVENT:
-                event = random_event(
-                    run_rng, fkey, character.seen_events, act=act
+                from .event_room import run_event_room
+
+                died, event_attrs = run_event_room(
+                    agent,
+                    character,
+                    run_rng,
+                    result,
+                    act=act,
+                    fkey=fkey,
+                    position=(floor_num, x_pos),
+                    sts_map=sts_map,
+                    path=path,
+                    step_idx=step_idx,
                 )
-                character.seen_events.append(event.event_id)
-                log.info("FLOOR %d EVENT: %s", fkey + 1, event.event_id)
-
-                # Set up multi-phase event state if needed
-                if event.multi_phase and event.event_id == "Dead Adventurer":
-                    from .events import _da_state, dead_adventurer_setup
-
-                    _da_state.clear()
-                    _da_state.update(dead_adventurer_setup(run_rng, fkey))
-                elif event.multi_phase and event.event_id == "Scrap Ooze":
-                    from .events import _ooze_state, _scrap_ooze_setup
-
-                    _ooze_state.clear()
-                    _ooze_state.update(_scrap_ooze_setup())
-
-                # Multi-phase event loop (single iteration for normal events)
-                event_done = False
-                event_damage = 0
-                event_enemies_str = ""
-                while not event_done:
-                    choice_idx = agent.pick_event_choice(
-                        event,
-                        character,
-                        sts_map=sts_map,
-                        current_position=(floor_num, x_pos),
-                    )
-                    choice_idx = int(choice_idx)
-
-                    event_phase = 0
-                    if event.multi_phase and event.event_id == "Dead Adventurer":
-                        from .events import _da_state as _da_phase_st
-
-                        event_phase = _da_phase_st.get("phase", 0)
-
-                    desc = resolve_event(
-                        event.event_id,
-                        choice_idx,
-                        character,
-                        run_rng,
-                        fkey,
-                        phase=event_phase,
-                    )
-                    log.info("  Event result: %s", desc)
-
-                    # Match and Keep: if agent chose Play, set up grid and
-                    # run the matching sub-loop.  Each attempt requires two
-                    # slot picks (up to 5 attempts = up to 10 pick_event_choice
-                    # calls).  The budget is started once on the first call and
-                    # shared across all subsequent calls via reset_budget=False.
-                    if event.event_id == "Match and Keep" and choice_idx == 0:
-                        from .events import (
-                            EventChoice,
-                            EventSpec,
-                            match_and_keep_setup_for_floor,
-                            match_and_keep_resolve,
-                            match_and_keep_grid_view,
-                            match_and_keep_grid_text,
-                            match_and_keep_done,
-                            match_and_keep_attempts_remaining,
-                            match_and_keep_extra_context,
-                        )
-
-                        match_and_keep_setup_for_floor(character, run_rng, fkey)
-                        mk_context = match_and_keep_extra_context()
-
-                        _noop: EventChoice = EventChoice(
-                            label="", effect=lambda c, r: ""
-                        )
-
-                        reset = True
-                        while not match_and_keep_done():
-                            grid = match_and_keep_grid_view()
-                            attempts = match_and_keep_attempts_remaining()
-                            available = [
-                                i
-                                for i, s in enumerate(grid)
-                                if s.state.name != "MATCHED"
-                            ]
-                            first_description = (
-                                f"Attempts remaining: {attempts}\nGrid:\n"
-                                f"{match_and_keep_grid_text(grid)}"
-                            )
-
-                            # First slot pick
-                            first_event = EventSpec(
-                                event_id="Match and Keep - Pick First",
-                                description=first_description,
-                                choices=[
-                                    EventChoice(
-                                        label=f"Slot {i}: {grid[i].visible_card or '?'}",
-                                        effect=_noop.effect,
-                                    )
-                                    for i in available
-                                ],
-                            )
-                            c1 = agent.pick_event_choice(
-                                first_event,
-                                character,
-                                extra_context=mk_context,
-                                reset_budget=reset,
-                                sts_map=sts_map,
-                                current_position=(floor_num, x_pos),
-                            )
-                            idx1 = available[max(0, min(c1, len(available) - 1))]
-
-                            # Second slot pick: show idx1 as CHOSEN (card revealed)
-                            # so the agent knows what they're trying to match.
-                            remaining = [i for i in available if i != idx1]
-                            second_description = (
-                                f"Attempts remaining: {attempts}\nGrid:\n"
-                                f"{match_and_keep_grid_text(grid, chosen_idx=idx1)}"
-                            )
-                            second_event = EventSpec(
-                                event_id="Match and Keep - Pick Second",
-                                description=second_description,
-                                choices=[
-                                    EventChoice(
-                                        label=f"Slot {i}: {grid[i].visible_card or '?'}",
-                                        effect=_noop.effect,
-                                    )
-                                    for i in remaining
-                                ],
-                            )
-                            c2 = agent.pick_event_choice(
-                                second_event,
-                                character,
-                                extra_context=mk_context,
-                                reset_budget=False,
-                                sts_map=sts_map,
-                                current_position=(floor_num, x_pos),
-                            )
-                            idx2 = remaining[max(0, min(c2, len(remaining) - 1))]
-
-                            desc = match_and_keep_resolve(idx1, idx2, character)
-                            log.info("  M&K: %s", desc)
-                            reset = False  # remaining attempts share the same budget
-
-                        log.info("  M&K complete")
-
-                    # Card removal: if the choice requires it, ask the agent
-                    choice = event.choices[choice_idx]
-                    if choice.requires_card_removal:
-                        card = agent.pick_card_to_remove(
-                            character,
-                            sts_map=sts_map,
-                            current_position=(floor_num, x_pos),
-                        )
-                        if card and card in character.deck:
-                            character.deck.remove(card)
-                            log.info("  Card removed: %s", card)
-                        else:
-                            log.info("  Card removal skipped (agent returned %s)", card)
-
-                    # Card transform: if the choice requires it, ask the agent
-                    if choice.requires_card_transform:
-                        card = agent.pick_card_to_transform(
-                            character,
-                            sts_map=sts_map,
-                            current_position=(floor_num, x_pos),
-                        )
-                        if card and card in character.deck:
-                            from .events import transform_card
-
-                            new_card = transform_card(
-                                character, card, run_rng, fkey
-                            )
-                            log.info("  Card transformed: %s -> %s", card, new_card)
-                        else:
-                            log.info(
-                                "  Card transform skipped (agent returned %s)", card
-                            )
-
-                    # Card upgrade: if the choice requires it, ask the agent
-                    if choice.requires_card_upgrade:
-                        card = agent.pick_card_to_upgrade(
-                            character,
-                            sts_map=sts_map,
-                            current_position=(floor_num, x_pos),
-                        )
-                        if card:
-                            from ..combat.cards import apply_upgrade, find_upgrade_index
-
-                            idx = find_upgrade_index(character.deck, card)
-                            if idx is not None:
-                                before = character.deck[idx]
-                                character.deck[idx] = apply_upgrade(before)
-                                log.info(
-                                    "  Card upgraded: %s -> %s",
-                                    before,
-                                    character.deck[idx],
-                                )
-                            else:
-                                log.info(
-                                    "  Card upgrade skipped (agent returned %s)", card
-                                )
-                        else:
-                            log.info("  Card upgrade skipped (agent returned %s)", card)
-
-                    # Check if event choice triggers combat
-                    if choice.triggers_combat:
-                        # Determine encounter details
-                        combat_enc_type = event.encounter_type or "monster"
-                        combat_enc_id = event.encounter_id or ""
-
-                        # Dead Adventurer: combat details come from phase state
-                        if event.event_id == "Dead Adventurer":
-                            from .events import _da_state as da_st
-
-                            if da_st.get("combat_needed"):
-                                combat_enc_type = da_st["combat_encounter_type"]
-                                combat_enc_id = da_st["combat_encounter_id"]
-
-                        if combat_enc_id:
-                            combat_seed = run_rng.combat_seed(fkey)
-                            combat = builder.build_combat(
-                                combat_enc_type,
-                                combat_enc_id,
-                                combat_seed,
-                                character=character,
-                            )
-
-                            damage = agent.run_battle(combat)
-                            event_damage += damage
-                            result.damage_taken_total += damage
-                            result.max_hp_gained_total += combat.max_hp_gained
-
-                            obs = combat.observe()
-                            event_enemies_str = ", ".join(
-                                e.name
-                                for e in combat._state.enemies
-                                if e.name != "Empty"
-                            )
-                            result.combat_log.append(
-                                f"FLOOR {fkey + 1} (event_combat/{combat_enc_id}): "
-                                f"enemies=[{event_enemies_str}] damage={damage} turns={obs.turn} "
-                                f"outcome={'died' if obs.player_dead else 'won'}"
-                            )
-                            if obs.player_dead:
-                                log.info(
-                                    "FLOOR %d EVENT COMBAT (%s): DIED (damage=%d)",
-                                    fkey + 1,
-                                    combat_enc_id,
-                                    damage,
-                                )
-                                character.player_hp = 0
-                                result.final_hp = 0
-                                died = True
-                                result.damage_per_floor.append(event_damage)
-                                break
-                            else:
-                                character.player_hp = obs.player_hp
-                                character.player_max_hp = obs.player_max_hp
-                                character.potions = list(combat._state.potions)
-                                builder.sync_combat_counters(character, combat)
-                                relics_mod.on_combat_end(character)
-                                result.final_hp = character.player_hp
-                                result.max_hp = character.player_max_hp
-
-                                log.info(
-                                    "FLOOR %d EVENT COMBAT (%s): WON (damage=%d, hp=%d/%d)",
-                                    fkey + 1,
-                                    combat_enc_id,
-                                    damage,
-                                    character.player_hp,
-                                    character.player_max_hp,
-                                )
-
-                                # Apply Dead Adventurer bonus rewards
-                                if event.event_id == "Dead Adventurer":
-                                    from .events import _da_state as da_st
-
-                                    if da_st.get("combat_needed"):
-                                        gold_reward = da_st.get("combat_gold_reward", 0)
-                                        character.gold += gold_reward
-                                        log.info("  DA bonus gold: %d", gold_reward)
-                                        if da_st.get("combat_relic_reward"):
-                                            relic = roll_elite_relic(
-                                                run_rng.derive(
-                                                    "relic", fkey, "event_elite"
-                                                ),
-                                                owned=character.relics,
-                                            )
-                                            if relic:
-                                                character.add_relic(relic)
-                                                log.info("  DA bonus relic: %s", relic)
-                                        da_st["combat_needed"] = False
-
-                                # Apply Mushrooms bonus rewards (gold + Odd Mushroom relic)
-                                if event.event_id == "Hypnotizing Colored Mushrooms":
-                                    gold_rng = run_rng.derive("gold", fkey, "mushrooms")
-                                    gold_reward = gold_rng.randint(20, 30)
-                                    character.gold += gold_reward
-                                    character.add_relic("Odd Mushroom")
-                                    log.info(
-                                        "  Mushrooms reward: %d gold + Odd Mushroom",
-                                        gold_reward,
-                                    )
-
-                                # Standard combat rewards (cards, potions, gold)
-                                _apply_combat_rewards(
-                                    character,
-                                    result,
-                                    combat_enc_type,
-                                    combat_seed,
-                                    run_rng,
-                                    agent,
-                                    reward_floor=fkey + 1,
-                                    sts_map=sts_map,
-                                    current_position=(floor_num, x_pos),
-                                    remaining_path=_agent_remaining_path(
-                                        agent,
-                                        sts_map,
-                                        character,
-                                        (floor_num, x_pos),
-                                        path,
-                                        step_idx,
-                                    ),
-                                    act=act,
-                                )
-
-                    # Check if multi-phase event should continue
-                    if event.multi_phase and event.event_id == "Dead Adventurer":
-                        from .events import _da_state as da_st
-
-                        if da_st.get("phase", 0) < 3 and not da_st.get("combat_needed"):
-                            event_done = False  # Can loot again
-                        else:
-                            event_done = True
-                    elif event.multi_phase and event.event_id == "Scrap Ooze":
-                        from .events import _ooze_state as ooze_st
-
-                        event_done = ooze_st.get("done", True)
-                    else:
-                        event_done = True
-
-                attrs.update(
-                    {
-                        "event_id": event.event_id,
-                        "choice_idx": choice_idx,
-                        "event_result": str(desc),
-                        "enemies": event_enemies_str,
-                    }
-                )
-                result.encounter_types.append("event")
-                result.damage_per_floor.append(event_damage)
-                result.floors_cleared += 1
+                attrs.update(event_attrs)
 
             elif room_type == RoomType.SHOP:
                 log.info("FLOOR %d SHOP", fkey + 1)
@@ -1237,24 +900,40 @@ def _execute_rest_choice(
 
     Falls back to healing if UPGRADE was chosen but no targets exist or
     the chosen card isn't upgradeable.
+
+    Coffee Dripper forbids Rest and Fusion Hammer forbids Smith: a forbidden
+    choice falls back to the other option (Smith uses the best target); with
+    neither available nothing happens (REST with 0 HP healed).
     """
+    from ..combat.cards import find_upgrade_index
+
+    can_rest = relics_mod.can_rest(character.relics)
+    can_smith = relics_mod.can_upgrade(character.relics)
     result = agent.pick_rest_choice(
         character,
         sts_map=sts_map,
         current_position=current_position,
     )
 
-    if result.choice == RestChoice.UPGRADE and result.card_upgraded:
+    if result.choice == RestChoice.UPGRADE and result.card_upgraded and can_smith:
         target = result.card_upgraded
-        from ..combat.cards import find_upgrade_index
-
         if find_upgrade_index(character.deck, target) is not None:
             rest_upgrade(character, target)
             return _RestExecResult(RestChoice.UPGRADE, card_upgraded=target)
         # Card not found or not upgradeable — fall through to heal
 
-    healed = rest_heal(character)
-    return _RestExecResult(RestChoice.REST, hp_healed=healed)
+    if can_rest:
+        healed = rest_heal(character)
+        return _RestExecResult(RestChoice.REST, hp_healed=healed)
+
+    if can_smith:
+        target = _best_upgrade_target(character)
+        if target is not None:
+            rest_upgrade(character, target)
+            return _RestExecResult(RestChoice.UPGRADE, card_upgraded=target)
+
+    log.info("  Rest site: no available option (relics=%s)", character.relics)
+    return _RestExecResult(RestChoice.REST, hp_healed=0)
 
 
 def _upcoming_from_path(
@@ -1269,6 +948,130 @@ def _upcoming_from_path(
             continue
         upcoming.append((node.room_type.name.lower(), ""))
     return upcoming
+
+
+_ASTROLABE_PICKS = 3
+_EMPTY_CAGE_REMOVALS = 2
+
+
+def _select_deck_cards(
+    pick_fn: Any,
+    character: Character,
+    count: int,
+    *,
+    rng: Any,
+    purpose: str,
+    **kwargs: Any,
+) -> list[str]:
+    """Mandatory multi-card selection from the deck (C++ card-select screen).
+
+    Asks ``pick_fn(character, purpose=..., candidates=..., picks_remaining=...)``
+    *count* times.  Each chosen card is taken out of ``character.deck`` right
+    away so the agent cannot pick the same copy twice; the caller decides what
+    happens to the returned cards.  Untransformable/unremovable cards (Curse of
+    the Bell, Necronomicurse, Ascender's Bane) are never eligible.  A ``None``
+    or ineligible pick falls back to a random eligible card, because the
+    screen cannot be cancelled.
+    """
+    from .relic_hooks import UNTRANSFORMABLE_CARDS
+
+    selected: list[str] = []
+    for i in range(count):
+        eligible = [c for c in character.deck if c.rstrip("+") not in UNTRANSFORMABLE_CARDS]
+        if not eligible:
+            break
+        pick = pick_fn(
+            character,
+            purpose=purpose,
+            candidates=list(eligible),
+            picks_remaining=count - i,
+            **kwargs,
+        )
+        if pick not in eligible:
+            fallback = rng.choice(eligible)
+            log.info("  %s: invalid pick %r, using %s", purpose, pick, fallback)
+            pick = fallback
+        character.deck.remove(pick)
+        selected.append(pick)
+    return selected
+
+
+def _on_boss_relic_obtained(
+    agent: RunAgentProtocol,
+    character: Character,
+    relic: str,
+    run_rng: RunRNG,
+    floor_key: int,
+    *,
+    result: RunResult | None = None,
+    sts_map: StSMap | None = None,
+    current_position: tuple[int, int] | None = None,
+) -> None:
+    """Obtain a boss relic and resolve its pickup effects.
+
+    Decision-free effects (Pandora's Box, Calling Bell, Black Blood, Tiny
+    House gold/HP/potion/upgrade) run in ``relic_hooks.apply_relic_on_obtain``
+    via :meth:`Character.add_relic`; the ones that need the agent run here:
+
+    * Astrolabe — choose 3 cards; each is transformed, then upgraded.
+    * Empty Cage — choose 2 cards to remove.
+    * Tiny House — a card reward to pick from.
+    """
+    from ..combat.cards import apply_upgrade, is_upgradable
+    from .relic_hooks import transformed_card
+    from .rewards import roll_card_rewards
+
+    potions_before = len(character.potions)
+    character.add_relic(relic, rng=run_rng.derive("relic_obtain", floor_key, relic))
+    kwargs: dict[str, Any] = {"sts_map": sts_map, "current_position": current_position}
+
+    if relic == "Astrolabe":
+        rng = run_rng.derive("transform", floor_key, relic)
+        picked = _select_deck_cards(
+            agent.pick_card_to_transform,
+            character,
+            _ASTROLABE_PICKS,
+            rng=rng,
+            purpose="Astrolabe",
+            **kwargs,
+        )
+        for card in picked:
+            new_card = transformed_card(card, rng)
+            if is_upgradable(new_card):
+                new_card = apply_upgrade(new_card)
+            character.add_card(new_card)
+            log.info("  Astrolabe: %s -> %s", card, new_card)
+    elif relic == "EmptyCage":
+        removed = _select_deck_cards(
+            agent.pick_card_to_remove,
+            character,
+            _EMPTY_CAGE_REMOVALS,
+            rng=run_rng.derive("relic_obtain", floor_key, relic, "fallback"),
+            purpose="EmptyCage",
+            **kwargs,
+        )
+        log.info("  Empty Cage: removed %s", removed)
+    elif relic == "TinyHouse":
+        # C++ createCardReward(BOSS_TREASURE): normal (non-elite) rarities.
+        cards, factor = roll_card_rewards(
+            run_rng.derive("card_reward", floor_key, relic),
+            room=_RewardRoom.MONSTER,
+            card_rarity_factor=character.card_rarity_factor,
+            event_bus=character.event_bus,
+            relics=character.relics,
+            act=character.act,
+        )
+        character.card_rarity_factor = factor
+        picked_card = agent.pick_card(
+            character, list(cards), [], run_rng.combat_seed(floor_key), **kwargs
+        )
+        if picked_card is not None and picked_card in cards:
+            character.add_card(picked_card)
+            if result is not None:
+                result.cards_added.append(picked_card)
+        log.info("  Tiny House card reward: picked %s from %s", picked_card, cards)
+        if result is not None and len(character.potions) > potions_before:
+            result.potions_gained.append(character.potions[-1])
 
 
 def _apply_combat_rewards(
@@ -1325,7 +1128,9 @@ def _apply_combat_rewards(
     else:
         log.info("  Card reward: skipped %s", offer.card_choices)
 
-    if offer.potion is not None:
+    if offer.potion is not None and not character.can_obtain_potions():
+        log.info("  Potion reward: %s lost (Sozu)", offer.potion)
+    elif offer.potion is not None:
         floor_label = f"floor {reward_floor}" if reward_floor is not None else "floor ?"
         if len(character.potions) < character.max_potion_slots:
             character.add_potion(offer.potion)
@@ -1364,7 +1169,7 @@ def _apply_combat_rewards(
                     discard,
                 )
 
-    character.gold += offer.gold
+    character.gain_gold(offer.gold)
 
     if room == _RewardRoom.ELITE:
         relic = roll_elite_relic(
@@ -1374,6 +1179,18 @@ def _apply_combat_rewards(
         if relic is not None:
             character.add_relic(relic)
             log.info("  Elite relic reward: %s", relic)
+        if "BlackStar" in character.relics:
+            # Black Star: a second elite relic, never a campfire relic
+            # (C++ returnNonCampfireRelic).
+            from .relic_hooks import CAMPFIRE_RELICS
+
+            second = roll_elite_relic(
+                run_rng.derive("relic", reward_floor_idx, "elite_black_star"),
+                owned=list(character.relics) + sorted(CAMPFIRE_RELICS),
+            )
+            if second is not None:
+                character.add_relic(second)
+                log.info("  Black Star relic reward: %s", second)
     elif room == _RewardRoom.BOSS:
         available = roll_boss_relic_choices(
             run_rng.derive("relic", reward_floor_idx, "boss"),
@@ -1384,5 +1201,14 @@ def _apply_combat_rewards(
             if relic is None:
                 log.info("  Boss relic reward: skipped %s", available)
             else:
-                character.add_relic(relic)
+                _on_boss_relic_obtained(
+                    agent,
+                    character,
+                    relic,
+                    run_rng,
+                    reward_floor_idx,
+                    result=result,
+                    sts_map=sts_map,
+                    current_position=current_position,
+                )
                 log.info("  Boss relic reward: %s", relic)

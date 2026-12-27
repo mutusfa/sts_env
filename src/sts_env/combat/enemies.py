@@ -37,6 +37,7 @@ class IntentType(Enum):
     ATTACK_DEBUFF = auto() # enemy attacks AND debuffs the player
     SPLIT = auto()         # large slime splits into two mediums
     ESCAPE = auto()        # Looter/Mugger: enemy flees combat
+    STUN = auto()          # Byrd / Shelled Parasite: stunned, does nothing this turn
 
 
 @dataclass(frozen=True)
@@ -62,6 +63,8 @@ class Intent:
     energy_loss: int = 0
     # Gold stolen from the player (Looter/Mugger Mug); refunded if enemy is killed
     gold_steal: int = 0
+    # Shelled Parasite Suck (C++ Actions::VampireAttack): heal attacker by unblocked damage
+    vampire: bool = False
 
 
 @dataclass(frozen=True)
@@ -821,7 +824,7 @@ _LOOTER = EnemySpec("Looter", hp_min=44, hp_max=48)
 
 _LO_MUG        = Intent(IntentType.ATTACK, damage=10, hits=1, gold_steal=15)
 _LO_SMOKE_BOMB = Intent(IntentType.DEFEND, block_gain=6)
-_LO_LUNGE      = Intent(IntentType.ATTACK, damage=12, hits=1)
+_LO_LUNGE      = Intent(IntentType.ATTACK, damage=12, hits=1, gold_steal=15)  # Lunge also steals (C++ LOOTER_LUNGE)
 _LO_ESCAPE     = Intent(IntentType.ESCAPE)
 
 
@@ -852,13 +855,15 @@ register_enemy(_LOOTER, _looter_intent)
 # Mugger
 # ---------------------------------------------------------------------------
 # HP 48-52.  Same script as Looter but SmokeBomb gives 11 block and Lunge deals 16 dmg.
+# Thievery is 15 at asc 0 (preBattleAction: buff<MS::THIEVERY>(asc17 ? 20 : 15)); both Mug
+# and Lunge steal it.
 # Source: MonsterSpecific.cpp line ~944
 
 _MUGGER = EnemySpec("Mugger", hp_min=48, hp_max=52)
 
-_MU_MUG        = Intent(IntentType.ATTACK, damage=10, hits=1, gold_steal=20)
+_MU_MUG        = Intent(IntentType.ATTACK, damage=10, hits=1, gold_steal=15)
 _MU_SMOKE_BOMB = Intent(IntentType.DEFEND, block_gain=11)
-_MU_LUNGE      = Intent(IntentType.ATTACK, damage=16, hits=1)
+_MU_LUNGE      = Intent(IntentType.ATTACK, damage=16, hits=1, gold_steal=15)
 _MU_ESCAPE     = Intent(IntentType.ESCAPE)
 
 

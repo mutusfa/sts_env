@@ -142,7 +142,9 @@ def _brutality(state: CombatState, owner: Owner, payload: dict) -> None:
         return
     # Only player has HP to lose
     if owner == "player":
-        state.player_hp = max(0, state.player_hp - 1)
+        from .engine import lose_hp
+
+        lose_hp(state, 1)
         state.piles.draw_cards(1, state.rng, state=state)
 
 
@@ -164,7 +166,9 @@ def _combust(state: CombatState, owner: Owner, payload: dict) -> None:
     if powers is None or powers.combust <= 0:
         return
     if owner == "player":
-        state.player_hp = max(0, state.player_hp - powers.combust)
+        from .engine import lose_hp
+
+        lose_hp(state, powers.combust)
         dmg = powers.combust_dmg
         for ei, enemy in enumerate(state.enemies):
             if enemy.hp > 0 and enemy.name != "Empty":
@@ -207,8 +211,8 @@ def _regen_eot(state: CombatState, owner: Owner, payload: dict) -> None:
 
 @listener(Event.HP_LOSS, "plated_armor_loss", subscriptions=[(POWER_SUBSCRIPTIONS, "plated_armor")])
 def _plated_armor_on_damage(state: CombatState, owner: Owner, payload: dict) -> None:
-    if owner != "player":
-        return
+    if owner != "player" or payload.get("hp_loss_type"):
+        return  # HP_LOSS-type damage (self-damage, Decay...) keeps Plated Armor
     if state.player_powers.plated_armor > 0:
         state.player_powers.plated_armor -= 1
 

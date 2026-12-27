@@ -95,6 +95,17 @@ def _vajra(state: CombatState, owner: Owner, payload: dict) -> None:
         state.player_powers.strength += 1
 
 
+@listener(Event.COMBAT_START_PRE_DRAW, "philosophers_stone", subscriptions=[(RELIC_SUBSCRIPTIONS, "PhilosophersStone")])
+def _philosophers_stone(state: CombatState, owner: Owner, payload: dict) -> None:
+    """Philosopher's Stone: every enemy starts with 1 Strength (spawns: see
+    relic_state.apply_spawn_relics)."""
+    if not _active(state, "PhilosophersStone"):
+        return
+    for enemy in state.enemies:
+        if enemy.name != "Empty" and enemy.hp > 0:
+            enemy.powers.strength += 1
+
+
 @listener(Event.COMBAT_START_PRE_DRAW, "preserved_insect", subscriptions=[(RELIC_SUBSCRIPTIONS, "PreservedInsect")])
 def _preserved_insect(state: CombatState, owner: Owner, payload: dict) -> None:
     if not _active(state, "PreservedInsect") or not state.is_elite:
@@ -123,6 +134,21 @@ def _pantograph(state: CombatState, owner: Owner, payload: dict) -> None:
 
 
 # ---------------------------------------------------------------------------
+# Snecko Eye (boss relic)
+# ---------------------------------------------------------------------------
+# C++ BattleContext.cpp ~213: at combat start the player is Confused; the relic
+# also raises cardDrawPerTurn by 2 (opening hand and every turn).  The engine
+# adds ``player_powers.draw_per_turn_bonus`` to every per-turn draw.
+
+@listener(Event.COMBAT_START_PRE_DRAW, "snecko_eye", subscriptions=[(RELIC_SUBSCRIPTIONS, "SneckoEye")])
+def _snecko_eye(state: CombatState, owner: Owner, payload: dict) -> None:
+    if not _active(state, "SneckoEye"):
+        return
+    state.player_powers.confused = True
+    state.player_powers.draw_per_turn_bonus += 2
+
+
+# ---------------------------------------------------------------------------
 # Post-draw combat start
 # ---------------------------------------------------------------------------
 
@@ -133,6 +159,18 @@ def _bag_of_marbles(state: CombatState, owner: Owner, payload: dict) -> None:
     for enemy in state.enemies:
         if enemy.name != "Empty" and enemy.hp > 0:
             enemy.powers.vulnerable += 1
+
+
+@listener(Event.COMBAT_START, "mark_of_pain", subscriptions=[(RELIC_SUBSCRIPTIONS, "MarkOfPain")])
+def _mark_of_pain(state: CombatState, owner: Owner, payload: dict) -> None:
+    """Mark of Pain: 2 Wounds shuffled into the draw pile after the opening
+    draw (C++ atBattleStart MakeTempCardInDrawPile(WOUND, 2, random))."""
+    if not _active(state, "MarkOfPain"):
+        return
+    from .card import Card
+
+    for _ in range(2):
+        state.piles.spawn_shuffled_into_draw(Card("Wound"), state, state.rng)
 
 
 @listener(Event.COMBAT_START, "bag_of_preparation", subscriptions=[(RELIC_SUBSCRIPTIONS, "BagOfPreparation")])
@@ -152,25 +190,9 @@ def _ring_of_serpents(state: CombatState, owner: Owner, payload: dict) -> None:
     state.piles.draw_cards(1, state.rng, state=state)
 
 
-@listener(Event.TURN_START, "busted_crown", subscriptions=[(RELIC_SUBSCRIPTIONS, "BustedCrown")])
-def _busted_crown(state: CombatState, owner: Owner, payload: dict) -> None:
-    if owner != "player" or not _active(state, "BustedCrown"):
-        return
-    state.energy += 1
-
-
-@listener(Event.TURN_START, "coffee_dripper", subscriptions=[(RELIC_SUBSCRIPTIONS, "CoffeeDripper")])
-def _coffee_dripper(state: CombatState, owner: Owner, payload: dict) -> None:
-    if owner != "player" or not _active(state, "CoffeeDripper"):
-        return
-    state.energy += 1
-
-
-@listener(Event.TURN_START, "fusion_hammer", subscriptions=[(RELIC_SUBSCRIPTIONS, "FusionHammer")])
-def _fusion_hammer(state: CombatState, owner: Owner, payload: dict) -> None:
-    if owner != "player" or not _active(state, "FusionHammer"):
-        return
-    state.energy += 1
+# Boss-relic +1 energy (Busted Crown, Coffee Dripper, Fusion Hammer, Sozu, ...)
+# is part of the computed energy-per-turn (relic_state.energy_per_turn), so it
+# also applies on turn 1 and stacks.
 
 
 @listener(Event.TURN_START, "happy_flower", subscriptions=[(RELIC_SUBSCRIPTIONS, "HappyFlower")])
@@ -206,6 +228,14 @@ def _centennial_puzzle(state: CombatState, owner: Owner, payload: dict) -> None:
         return
     state.piles.draw_cards(3, state.rng, state=state)
     disable_relic_combat("CentennialPuzzle", state)
+
+
+@listener(Event.HP_LOSS, "runic_cube", subscriptions=[(RELIC_SUBSCRIPTIONS, "RunicCube")])
+def _runic_cube(state: CombatState, owner: Owner, payload: dict) -> None:
+    """Runic Cube: draw 1 whenever the player loses HP (C++ hpWasLost)."""
+    if owner != "player" or not _active(state, "RunicCube"):
+        return
+    state.piles.draw_cards(1, state.rng, state=state)
 
 
 @listener(Event.HP_LOSS, "lizard_tail", subscriptions=[(RELIC_SUBSCRIPTIONS, "LizardTail")])
