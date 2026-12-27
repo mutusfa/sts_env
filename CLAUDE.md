@@ -42,7 +42,12 @@ Handles single-combat turn-based battles. The public interface is `Combat`:
 
 ### Run layer (`src/sts_env/run/`)
 
-Manages the full Act 1 adventure: map navigation, deck building, HP carryover, and combat sequencing.
+Manages the full run (Acts 1–2): map navigation, deck building, HP carryover, and combat sequencing.
+Each act has its own map, `EncounterQueue(run_rng, act)` (pools in `encounter_queue.ACT_POOLS`) and event
+pool (`register_event(spec, acts=...)`). Entering a new act heals to full. Floors are absolute: Act 1 =
+1..16, Act 2 = 18..33 (17 is the boss-relic room); `Character.act` / `Character.map_position` give the
+act and the row/column on the current act's map. Act 1 RNG streams use bare domain names, later acts key
+by act / absolute floor, so Act 1 seeds replay unchanged.
 
 - **`Character`**: persistent player snapshot (deck, HP, relics, potions, gold, floor)
 - **`RunEventBus`**: run-level events (`card_added`, `relic_added`, `combat_won`, etc.) with listener hooks for relic effects
@@ -52,7 +57,9 @@ Manages the full Act 1 adventure: map navigation, deck building, HP carryover, a
 - **`Rewards`** (`rewards.py`): post-combat card/potion/relic selection
 - **`Relics`** (`relics.py`): run-level relic effects via `RunEventBus`
 
-The top-level function is `run_act1(agent, seed)` in `orchestrator.py`.
+The top-level function is `run_game(seed, agent, final_act=2)` in `orchestrator.py` (victory = beating
+`final_act`'s boss); `run_act1(seed, agent)` is the `final_act=1` wrapper. Event rooms run through
+`run/event_room.py`.
 
 ### Data flow
 
@@ -97,10 +104,12 @@ In practice: when building prompts or tool parameters for the strategy agent, de
 
 ## Implementation status
 
-Several areas are stubs or partially implemented (as of the current codebase):
-- EVENT, SHOP, and TREASURE rooms are no-ops (logged but do nothing)
-- Most relics are cosmetic — only `BurningBlood` has a mechanical effect in the combat layer
-- Some complex cards (`DemonForm`, `Corruption`, etc.) are no-op stubs
+Acts 1 and 2 are implemented (Act 2: all City hallway/elite/boss encounters, the 13 Act 2 events, all
+22 Ironclad boss relics). Known gaps:
+- Act 3 / Heart are not implemented (`ACT_POOLS` stops at 2)
+- One-time shared events (Knowing Skull, N'loth, The Joust, ...) are not implemented in any act
+- Monster/elite gold is flat (10/30), not the C++ random ranges; "?" rooms always roll an event
+- Nilry's Codex has no combat effect (needs an end-of-turn decision point)
 - `sts_lightspeed` oracle module is used for validation/comparison, not the primary implementation
 
 ## Reference implementation
